@@ -180,7 +180,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 
 - Live server stats: version, uptime, connections, memory and disk headroom, drain status, and a red `WAL FAILED` when persistence has stopped and puts are being refused
 - Per-tube job counts in fixed, colour-coded columns — ready, urgent, reserved, delayed, held, buried — beside a log-scaled bar sizing each tube against the busiest
-- Throughput rates: puts/s, reserves/s, deletes/s, and the two ways a reserved job goes back to the queue without its worker saying so: timeouts/s (its TTR ran out) and disconnects/s (its worker's connection closed; tuber 0.17.0-dev.4 and later)
+- Throughput rates: puts/s, reserves/s, deletes/s, and the two ways a reserved job goes back to the queue without its worker saying so: timeouts/s (its TTR ran out) and disconnects/s (its worker's connection closed; tuber 0.17.0-dev.4 and later). Puts, reserves and deletes count jobs, batched or not. A `reserve-batch` counted 1 however many jobs it handed over until tuber 0.18.0, which counts each, so reserves/s jumps on upgrading wherever workers batch
 - A detail pane for whichever tube the cursor is on: bimodal processing EWMA, percentiles, oldest job ages, bury rate, `idp:` dedups (a dedup against a buried job in red), jobs requeued by a timeout or a disconnect, watcher counts
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
@@ -195,6 +195,9 @@ runtimes, oldest ages and clients:
 
 Move onto the `server` footer row and the pane turns over to server-wide totals —
 memory, disk, WAL and TOAST headroom, recurring schedules, command counts, host.
+From tuber 0.18.0 a `batches` line under the command counts says how many
+`put-batch`, `reserve-batch` and `delete-batch` commands carried them, once a
+client has sent one.
 Memory headroom counts schedule entries as well as job bodies, since tuber
 charges both to `--max-jobs-size`:
 

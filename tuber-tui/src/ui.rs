@@ -1634,6 +1634,26 @@ fn server_detail_lines(server: &ServerStats, rates: ServerRates) -> Vec<DetailLi
         ]),
     });
 
+    // How many of the commands were batches (tuber 0.18.0): 1 each however
+    // many jobs they carried, which `commands` already counts. Named as the
+    // commands, since "12 reserves" here would read as jobs. Absent until a
+    // client batches, so a server that never sees one, beanstalkd included,
+    // looks as it did. No batch size: `cmd-put` counts single puts too.
+    let batches = joined(
+        [
+            (server.cmd_put_batch, "put-batch"),
+            (server.cmd_reserve_batch, "reserve-batch"),
+            (server.cmd_delete_batch, "delete-batch"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| pair(format_number(n), what))
+        .collect(),
+    );
+    if !batches.is_empty() {
+        lines.push(DetailLine { label: "batches", spans: batches });
+    }
+
     lines.push(DetailLine {
         label: "tuning",
         spans: joined(vec![
@@ -2296,10 +2316,14 @@ mod tests {
         server.current_schedules_size = 5_000_000;
         server.tcp_keepalive = 32_767;
         server.job_disconnects = 1_234_567;
+        // format_number's widest figure, in each batch count.
+        server.cmd_put_batch = 999_949;
+        server.cmd_reserve_batch = 999_949;
+        server.cmd_delete_batch = 999_949;
         let lines = draw_frame(&app, 80, 34);
         let pane_labels = [
             "rates", "memory", "schedule", "disk", "wal", "toast", "lost", "requeued", "cleanup", "clients",
-            "tuning",
+            "batches", "tuning",
         ];
         for label in pane_labels {
             let content = detail_line(&lines, label)
@@ -2494,6 +2518,49 @@ mod tests {
         assert_eq!(requeued, "14 timeouts (2.0/s) \u{00b7} 6 disconnects (3.0/s)");
         assert!(!detail_line(&lines, "rates").unwrap().contains("timeouts"), "said twice");
         assert!(!detail_line(&lines, "commands").unwrap().contains("timeouts"), "said twice");
+    }
+
+    /// tuber 0.18.0 counts its batch commands, 1 each however many jobs they
+    /// carry. The server pane says how many there were, under the job counts
+    /// they're already part of, and only once a client has batched.
+    #[test]
+    fn the_server_pane_counts_batch_commands_once_there_are_any() {
+        let pane = |yaml: &str| {
+            let mut app = App::new("test:11300".to_string());
+            app.update(Snapshot {
+                server: ServerStats::from_yaml(yaml),
+                tubes: sample_tubes(),
+                fetched_at: Instant::now(),
+            });
+            app.selected = Some(Selection::Server);
+            draw_frame(&app, 80, 34)
+        };
+
+        // beanstalkd, an older tuber, or a 0.18.0 nobody has batched against.
+        let lines = pane("version: tuber 0.17.0\ncmd-put: 9000\ncmd-reserve: 9000\ncmd-delete: 9000\n");
+        assert!(detail_line(&lines, "batches").is_none(), "{}", lines.join("\n"));
+
+        // Producers batching, workers not: only the counter that moved.
+        let lines = pane(
+            "version: tuber 0.18.0\ncmd-put: 3000\ncmd-put-batch: 3\ncmd-reserve: 3000\n\
+             cmd-reserve-batch: 0\ncmd-delete: 3000\ncmd-delete-batch: 0\n",
+        );
+        assert_eq!(detail_line(&lines, "batches").unwrap(), "3 put-batch");
+
+        let lines = pane(
+            "version: tuber 0.18.0\ncmd-put: 3000\ncmd-put-batch: 3\ncmd-reserve: 3000\n\
+             cmd-reserve-batch: 1500\ncmd-delete: 3000\ncmd-delete-batch: 12\n",
+        );
+        let frame = lines.join("\n");
+        assert_eq!(
+            detail_line(&lines, "batches").unwrap_or_else(|| panic!("no batches line:\n{frame}")),
+            "3 put-batch \u{00b7} 1.5K reserve-batch \u{00b7} 12 delete-batch"
+        );
+        // The jobs they carried are in commands, as they always were.
+        assert_eq!(
+            detail_line(&lines, "commands").unwrap(),
+            "3.0K puts \u{00b7} 3.0K reserves \u{00b7} 3.0K deletes"
+        );
     }
 
     #[test]

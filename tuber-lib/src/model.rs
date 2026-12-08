@@ -24,10 +24,29 @@ pub struct ServerStats {
     #[cfg_attr(feature = "serde", serde(default))]
     pub current_jobs_held: u64,
     pub current_jobs_buried: u64,
+    /// Jobs put, one by one or in a `put-batch`: tuber counts each job a
+    /// batch tried as a put.
     pub cmd_put: u64,
+    /// Jobs reserved by `reserve` and `reserve-batch`. Before tuber 0.18.0 a
+    /// `reserve-batch` added 1 here however many jobs it handed over; from
+    /// 0.18.0 it adds each one, so this jumps on upgrading where workers
+    /// batch.
     pub cmd_reserve: u64,
     pub cmd_reserve_with_timeout: u64,
+    /// Ids deleted, one by one or in a `delete-batch`.
     pub cmd_delete: u64,
+    /// `put-batch` commands, 1 each however many jobs they carried
+    /// (tuber 0.18.0). Their jobs are in `cmd_put` too, which counts single
+    /// puts as well, so the two don't give a batch's size. 0 from older
+    /// servers and beanstalkd, which do not send it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cmd_put_batch: u64,
+    /// `reserve-batch` commands, an empty one included (tuber 0.18.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cmd_reserve_batch: u64,
+    /// `delete-batch` commands (tuber 0.18.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cmd_delete_batch: u64,
     pub job_timeouts: u64,
     /// Jobs put back because the connection holding them closed: a worker
     /// that died or quit mid-job (tuber 0.17.0-dev.4). With `job_timeouts`,
@@ -44,6 +63,21 @@ pub struct ServerStats {
     pub max_job_size: u64,
     pub current_jobs_size: u64,
     pub max_jobs_size: u64,
+    /// Most jobs one `put-batch` can carry (tuber 0.18.0). 0 means the server
+    /// has no `put-batch`: beanstalkd would answer it `UNKNOWN_COMMAND` and
+    /// then read the frame as commands, so check this before sending one.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_put_batch: u64,
+    /// Largest `put-batch` frame in bytes: 16 MiB, or one job of
+    /// `max_job_size` and its line if that's larger (tuber 0.18.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_put_batch_bytes: u64,
+    /// Most jobs one `reserve-batch` can ask for (tuber 0.18.0; 0 before).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_reserve_batch: u64,
+    /// Most ids one `delete-batch` can name (tuber 0.18.0; 0 before).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub max_delete_batch: u64,
     /// Recurring schedule entries held, across all owners.
     pub current_schedules: u64,
     /// Memory the schedule entries are charged against `max_jobs_size`,
@@ -108,6 +142,9 @@ impl ServerStats {
             cmd_reserve: get_u64(&m, "cmd-reserve"),
             cmd_reserve_with_timeout: get_u64(&m, "cmd-reserve-with-timeout"),
             cmd_delete: get_u64(&m, "cmd-delete"),
+            cmd_put_batch: get_u64(&m, "cmd-put-batch"),
+            cmd_reserve_batch: get_u64(&m, "cmd-reserve-batch"),
+            cmd_delete_batch: get_u64(&m, "cmd-delete-batch"),
             job_timeouts: get_u64(&m, "job-timeouts"),
             job_disconnects: get_u64(&m, "job-disconnects"),
             total_jobs: get_u64(&m, "total-jobs"),
@@ -118,6 +155,10 @@ impl ServerStats {
             max_job_size: get_u64(&m, "max-job-size"),
             current_jobs_size: get_u64(&m, "current-jobs-size"),
             max_jobs_size: get_u64(&m, "max-jobs-size"),
+            max_put_batch: get_u64(&m, "max-put-batch"),
+            max_put_batch_bytes: get_u64(&m, "max-put-batch-bytes"),
+            max_reserve_batch: get_u64(&m, "max-reserve-batch"),
+            max_delete_batch: get_u64(&m, "max-delete-batch"),
             current_schedules: get_u64(&m, "current-schedules"),
             current_schedules_size: get_u64(&m, "current-schedules-size"),
             tcp_keepalive: get_u64(&m, "tcp-keepalive"),
@@ -491,6 +532,39 @@ queue-time-samples: 28089
         assert_eq!(JobStats::from_yaml("---\ndisconnects: 2\n").disconnects, 2);
         // Servers before tuber 0.17.0-dev.4 don't count them.
         assert_eq!(TubeStats::from_yaml(PAUSED_TUBE).total_disconnects, 0);
+    }
+
+    #[test]
+    fn parses_batch_counters_and_limits() {
+        let s = ServerStats::from_yaml(
+            "---\ncmd-put: 5000\ncmd-put-batch: 5\ncmd-reserve-batch: 12\n\
+             cmd-delete-batch: 9\nmax-put-batch: 1000\nmax-put-batch-bytes: 16777216\n\
+             max-reserve-batch: 1000\nmax-delete-batch: 1000\n",
+        );
+        assert_eq!(s.cmd_put, 5000);
+        assert_eq!(
+            (s.cmd_put_batch, s.cmd_reserve_batch, s.cmd_delete_batch),
+            (5, 12, 9)
+        );
+        assert_eq!(s.max_put_batch, 1000);
+        assert_eq!(s.max_put_batch_bytes, 16_777_216);
+        assert_eq!(s.max_reserve_batch, 1000);
+        assert_eq!(s.max_delete_batch, 1000);
+    }
+
+    /// Servers before tuber 0.18.0, and beanstalkd, send none of them. A 0
+    /// `max_put_batch` is how a client tells it can't send `put-batch`.
+    #[test]
+    fn batch_fields_default_to_zero_when_absent() {
+        let s = ServerStats::from_yaml("---\nversion: 1.13\ncmd-put: 40\n");
+        assert_eq!(
+            (s.cmd_put_batch, s.cmd_reserve_batch, s.cmd_delete_batch),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (s.max_put_batch, s.max_put_batch_bytes, s.max_reserve_batch, s.max_delete_batch),
+            (0, 0, 0, 0)
+        );
     }
 
     #[test]
