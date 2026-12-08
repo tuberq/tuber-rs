@@ -1,3 +1,4 @@
+use crate::theme::Background;
 use std::time::{Duration, Instant};
 use tuber_lib::model::{Snapshot, TubeStats};
 
@@ -107,6 +108,9 @@ pub struct App {
     pub mode: Mode,
     pub hide_empty: bool,
     pub status: Option<Status>,
+    /// Light or dark, for the band behind the selected row. Kept current by
+    /// main as the theme changes.
+    pub background: Background,
 }
 
 impl App {
@@ -124,6 +128,7 @@ impl App {
             // work. Paused tubes stay visible even at zero — see pinned.
             hide_empty: true,
             status: None,
+            background: Background::default(),
         }
     }
 

@@ -1,4 +1,5 @@
 mod app;
+mod theme;
 mod ui;
 
 use app::{
@@ -50,6 +51,9 @@ enum PollMsg {
     Snapshot(Box<Snapshot>),
     Error(String),
     Status { msg: String, error: bool },
+    /// The system appearance changed, and the terminal is taken to have
+    /// followed it.
+    Background(theme::Background),
 }
 
 /// A server command a keypress asked for.
@@ -309,6 +313,27 @@ fn spawn_command(addr: String, command: Command, tx: mpsc::Sender<PollMsg>) {
     });
 }
 
+/// Watch the system appearance, and report each change from `current`.
+///
+/// Only changes are sent, so a redraw happens when the theme flips rather than
+/// every time the appearance is checked.
+fn spawn_appearance_watcher(mut current: theme::Background, tx: mpsc::Sender<PollMsg>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(theme::APPEARANCE_POLL).await;
+            let Some(background) = theme::os_appearance().await else {
+                continue;
+            };
+            if background != current {
+                current = background;
+                if tx.send(PollMsg::Background(background)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // Everything that can refuse the arguments does so here, before the
@@ -325,13 +350,28 @@ async fn main() -> anyhow::Result<()> {
         let _ = crossterm::terminal::disable_raw_mode();
         anyhow::anyhow!("tuber-tui needs a terminal: {e}")
     })?;
-    let result = run(&mut terminal, addr, interval).await;
+    // Asked after try_init, so a run with no terminal has already failed and
+    // nothing is sent to one that is not there. Asked before `run`, because
+    // once crossterm is reading input it would take the reply for keypresses.
+    let terminal_background = theme::ask_terminal();
+    let result = run(&mut terminal, addr, interval, terminal_background).await;
     ratatui::restore();
     result
 }
 
-async fn run(terminal: &mut DefaultTerminal, addr: String, interval: Duration) -> anyhow::Result<()> {
+async fn run(
+    terminal: &mut DefaultTerminal,
+    addr: String,
+    interval: Duration,
+    terminal_background: Option<theme::Background>,
+) -> anyhow::Result<()> {
     let (tx, mut rx) = mpsc::channel::<PollMsg>(4);
+
+    let (background, follow_os) =
+        theme::starting_point(terminal_background, theme::os_appearance().await);
+    if follow_os {
+        spawn_appearance_watcher(background, tx.clone());
+    }
 
     // Kept for command dispatch and for display; the poller takes its own copies.
     let cmd_addr = addr.clone();
@@ -365,6 +405,7 @@ async fn run(terminal: &mut DefaultTerminal, addr: String, interval: Duration) -
     });
 
     let mut app = App::new(addr_label);
+    app.background = background;
     let mut event_stream = EventStream::new();
 
     // Initial render
@@ -377,6 +418,7 @@ async fn run(terminal: &mut DefaultTerminal, addr: String, interval: Duration) -
                     PollMsg::Snapshot(snap) => app.update(*snap),
                     PollMsg::Error(e) => app.set_error(e),
                     PollMsg::Status { msg, error } => app.set_status(msg, error),
+                    PollMsg::Background(background) => app.background = background,
                 }
                 terminal.draw(|f| ui::render(f, &app))?;
             }

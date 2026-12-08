@@ -2,6 +2,7 @@ use crate::app::{
     flush_plan, format_secs, kick_plan, kick_target, parse_count, parse_duration, parse_scope,
     plural, App, Mode, PromptKind, Selection, ServerRates,
 };
+use crate::theme::Background;
 use tuber_lib::model::{ServerStats, TubeStats};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -33,6 +34,36 @@ const BAR_SEP: &str = " | ";
 const CHART_MAX_SHARE: (usize, usize) = (2, 3);
 /// Width of the selection cursor column.
 const CURSOR_WIDTH: u16 = 1;
+/// The band behind the selected row on a dark terminal. The cursor alone marks
+/// which row is selected but not which numbers belong to it: on a long list the
+/// eye loses its place on the way from the name across to `buried`. A band
+/// carries it the whole way.
+///
+/// Fixed RGB rather than an ANSI colour, which the terminal's theme would pick:
+/// `DarkGray` is the dim placeholders' own colour, so they would vanish into
+/// it. A slate a step lighter than the usual dark themes keeps every state
+/// colour legible.
+///
+/// The text with no colour of its own (the name and the total) is fixed too.
+/// This is also the band used when the terminal would not say what it is, and
+/// on an undetected light theme the theme's dark text would sit on a dark band.
+const DARK_BAND: Style = Style::new()
+    .fg(Color::Rgb(220, 223, 228))
+    .bg(Color::Rgb(62, 68, 82));
+/// The band on a light terminal. The dark one is unreadable there: a light
+/// theme darkens its green and yellow to read on white, and on slate they all
+/// but disappear. A pale blue-grey is cool enough to stand out from a warm
+/// off-white background, and from the size bar's grey track. The theme's own
+/// text colour is kept, since it was made for a light background.
+const LIGHT_BAND: Style = Style::new().bg(Color::Rgb(214, 222, 236));
+
+/// The band for the selected row, given what the terminal is.
+fn band(background: Background) -> Style {
+    match background {
+        Background::Dark => DARK_BAND,
+        Background::Light => LIGHT_BAND,
+    }
+}
 /// Space between the blocks of a chart row.
 const GAP: usize = 2;
 /// Width of one job-state count column. `format_number` never needs more than
@@ -643,7 +674,11 @@ fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeSta
             spans.push(badge);
         }
 
-        lines.push(Line::from(spans));
+        lines.push(row_line(
+            spans,
+            is_selected.then(|| band(app.background)),
+            inner.width as usize,
+        ));
     }
 
     let rendered_rows = lines.len();
@@ -774,7 +809,11 @@ fn render_totals_footer(
     row.extend(count_spans(&totals, columns, Modifier::BOLD));
 
     frame.render_widget(
-        Paragraph::new(vec![Line::from(row)]),
+        Paragraph::new(vec![row_line(
+            row,
+            on_server.then(|| band(app.background)),
+            area.width as usize,
+        )]),
         Rect { y: area.y + 1, height: 1, ..area },
     );
 }
@@ -938,6 +977,25 @@ fn row_prefix(
             None => Span::raw(" ".repeat(TREND_WIDTH)),
         },
     ]
+}
+
+/// A chart row as a line, with `band` across all `width` columns when it is
+/// the selected one.
+///
+/// The band is the line's style rather than each span's, so a span's own colour
+/// still wins over the band's text colour. A paragraph paints a line's style
+/// only under its text, though, so the row is padded out to the chart's width:
+/// a band that stopped at the last column would leave the eye short of the
+/// pause badge, and ragged from one row to the next.
+fn row_line(mut spans: Vec<Span<'static>>, band: Option<Style>, width: usize) -> Line<'static> {
+    let Some(band) = band else {
+        return Line::from(spans);
+    };
+    let used: usize = spans.iter().map(Span::width).sum();
+    if used < width {
+        spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    Line::from(spans).style(band)
 }
 
 /// Total width of the count block, gaps included.
@@ -1919,8 +1977,8 @@ mod tests {
     /// block title, which ratatui draws on the top row.
     const HEADER_LINE: usize = 1;
 
-    /// Render the chart at `width` and give back its lines as plain text.
-    fn draw_chart(app: &App, width: u16, height: u16) -> Vec<String> {
+    /// Render the chart at `width` and give back the cells, styles and all.
+    fn draw_chart_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -1928,7 +1986,12 @@ mod tests {
                 render_tube_chart(frame, app, area, &app.visible_tubes());
             })
             .unwrap();
-        let buffer = terminal.backend().buffer().clone();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Render the chart at `width` and give back its lines as plain text.
+    fn draw_chart(app: &App, width: u16, height: u16) -> Vec<String> {
+        let buffer = draw_chart_buffer(app, width, height);
         (0..height)
             .map(|y| {
                 (0..width)
@@ -1999,6 +2062,75 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// The rows the app's band covers, each as its plain text. A row counts only
+    /// when the band spans its full width, so a band that stopped at the last
+    /// column would not be reported at all.
+    fn banded_rows(app: &App, width: u16, height: u16) -> Vec<String> {
+        let buffer = draw_chart_buffer(app, width, height);
+        let bg = band(app.background).bg.expect("a band has a background");
+        (0..height)
+            .filter(|&y| (0..width).all(|x| buffer[(x, y)].bg == bg))
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// On a long list the cursor says which row is selected but not which
+    /// numbers are its own; the band carries the row across to the last column.
+    #[test]
+    fn the_selected_row_is_banded_edge_to_edge() {
+        let mut app = app_with_selection(sample_tubes(), "covers");
+        let rows = banded_rows(&app, 130, 13);
+        // Exactly one row, and the right one: `covers-download` shares the
+        // prefix, so the name has to be followed by its total.
+        assert_eq!(rows.len(), 1, "expected one banded row, got {rows:?}");
+        assert!(rows[0].starts_with("\u{258c}"), "the cursor is off the band: {:?}", rows[0]);
+        assert!(rows[0].contains("covers  "), "banded the wrong row: {:?}", rows[0]);
+
+        // The server row is selectable like a tube, so it gets the band too.
+        app.selected = Some(Selection::Server);
+        let rows = banded_rows(&app, 130, 13);
+        assert_eq!(rows.len(), 1, "expected one banded row, got {rows:?}");
+        assert!(rows[0].contains("server"), "banded the wrong row: {:?}", rows[0]);
+
+        // On a light terminal it is the light band, and still edge to edge.
+        app.background = Background::Light;
+        let rows = banded_rows(&app, 130, 13);
+        assert_eq!(rows.len(), 1, "expected one banded row, got {rows:?}");
+        assert!(rows[0].contains("server"), "banded the wrong row: {:?}", rows[0]);
+    }
+
+    /// The band is only a background: a count keeps its state's colour on it,
+    /// which is what lets the headers stay the legend.
+    #[test]
+    fn the_band_keeps_the_state_colours() {
+        let mut app = app_with_selection(sample_tubes(), "work");
+        for (background, name_fg) in [
+            // Its name has no colour of its own, so on the dark band it takes
+            // the band's...
+            (Background::Dark, DARK_BAND.fg.unwrap()),
+            // ...and on the light one it keeps the theme's.
+            (Background::Light, Color::Reset),
+        ] {
+            app.background = background;
+            let buffer = draw_chart_buffer(&app, 130, 13);
+            let y = (0..13)
+                .find(|&y| Some(buffer[(0, y)].bg) == band(background).bg)
+                .expect("no banded row");
+            let line: String = (0..130).map(|x| buffer[(x, y)].symbol()).collect();
+            // work holds 893 buried, in buried's red.
+            let x = line.find("893").expect("work's buried count") as u16;
+            assert_eq!(buffer[(x, y)].fg, Color::Red, "{background:?}");
+            let x = line.find("work").unwrap() as u16;
+            assert_eq!(buffer[(x, y)].fg, name_fg, "{background:?}");
         }
     }
 

@@ -183,6 +183,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Throughput rates: puts/s, reserves/s, deletes/s, and the two ways a reserved job goes back to the queue without its worker saying so: timeouts/s (its TTR ran out) and disconnects/s (its worker's connection closed; tuber 0.17.0-dev.4 and later)
 - A detail pane for whichever tube the cursor is on: bimodal processing EWMA, percentiles, oldest job ages, bury rate, `idp:` dedups (a dedup against a buried job in red), jobs requeued by a timeout or a disconnect, watcher counts
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
+- A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
 - Buried job highlighting
 - Auto-reconnect on connection loss

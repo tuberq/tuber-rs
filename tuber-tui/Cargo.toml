@@ -16,3 +16,4 @@ tokio = { workspace = true }
 clap = { workspace = true }
 futures = "0.3"
 anyhow = { workspace = true }
+terminal-colorsaurus = "1.0"
