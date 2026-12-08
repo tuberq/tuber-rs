@@ -49,16 +49,18 @@ pub fn scripted_server(replies: &[&'static [u8]]) -> FakeServer {
                 return;
             }
             let line = line.trim_end().to_string();
-            // `<bytes>` is put's 5th word and schedule-put's 7th.
+            // `<bytes>` is put's 5th word and schedule-put's 7th, each body
+            // then CRLF; put-batch's 3rd, a frame with its CRLFs.
             let bytes_at = match line.split_whitespace().next() {
-                Some("put") => Some(4),
-                Some("schedule-put") => Some(6),
+                Some("put") => Some((4, 2)),
+                Some("schedule-put") => Some((6, 2)),
+                Some("put-batch") => Some((2, 0)),
                 _ => None,
             };
             let _ = tx.send(line.clone());
-            if let Some(i) = bytes_at {
+            if let Some((i, crlf)) = bytes_at {
                 let n: usize = line.split_whitespace().nth(i).unwrap().parse().unwrap();
-                let mut body = vec![0u8; n + 2];
+                let mut body = vec![0u8; n + crlf];
                 reader.read_exact(&mut body).unwrap();
                 body.truncate(n);
                 // A body that isn't UTF-8 is reported escaped, `\xff`.

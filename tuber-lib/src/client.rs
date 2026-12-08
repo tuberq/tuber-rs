@@ -36,6 +36,65 @@ impl PutResult {
     }
 }
 
+/// One job of a [`put_batch`](TuberClient::put_batch): what a
+/// [`put_tagged`](TuberClient::put_tagged) takes. Each job carries its own,
+/// as on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchJob<'a> {
+    pub priority: u32,
+    pub delay: u32,
+    pub ttr: u32,
+    pub body: &'a [u8],
+    /// Extension tags, as [`put_tagged`](TuberClient::put_tagged) takes them.
+    pub tags: &'a [String],
+}
+
+impl BatchJob<'_> {
+    /// `<pri> <delay> <ttr> <bytes> [tags]`: a `put` line without its verb
+    /// or CRLF.
+    fn line(&self) -> String {
+        let mut line = format!("{} {} {} {}", self.priority, self.delay, self.ttr, self.body.len());
+        for tag in self.tags {
+            line.push(' ');
+            line.push_str(tag);
+        }
+        line
+    }
+
+    /// What this job adds to a `put-batch` frame: its line, its body and both
+    /// CRLFs. Measured against [`PutBatchLimits::frame_bytes`].
+    pub fn frame_len(&self) -> usize {
+        self.line().len() + self.body.len() + 4
+    }
+}
+
+/// What one `put-batch` may hold, from the server's `stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PutBatchLimits {
+    /// Most jobs in one batch: `max-put-batch`.
+    pub jobs: usize,
+    /// Largest frame, every job's [`frame_len`](BatchJob::frame_len)
+    /// together: `max-put-batch-bytes`.
+    pub frame_bytes: usize,
+    /// Largest body: `max-job-size`. A batch holding a bigger one is refused
+    /// whole, with [`Error::JobTooBig`].
+    pub body_bytes: usize,
+}
+
+/// What a [`put_batch`](TuberClient::put_batch) did. The server tries the
+/// jobs in order and stops at the first it refuses, so what got in is always
+/// the batch's first jobs.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PutBatch {
+    /// One result per job put, in order: the batch's first `put.len()` jobs.
+    pub put: Vec<PutResult>,
+    /// Why job `put.len()` was refused (`OutOfMemory`, `Draining`, …), if
+    /// one was. The jobs after it weren't tried.
+    pub refused: Option<Error>,
+}
+
 /// Parse a `put` reply. `INSERTED <id>` is a fresh insert; a trailing state
 /// (`INSERTED <id> <state> [<pri>]`) means an `idp:` key matched an existing
 /// job and nothing was enqueued. `BURIED <id>` is a fresh insert buried on
@@ -138,6 +197,9 @@ pub struct TuberClient {
     timeout: Option<Duration>,
     /// When the command in flight gives up, set as it is sent.
     deadline: Option<tokio::time::Instant>,
+    /// The server's `put-batch` limits once asked: `Some(None)` for a server
+    /// without it.
+    batch_limits: Option<Option<PutBatchLimits>>,
 }
 
 impl TuberClient {
@@ -163,6 +225,7 @@ impl TuberClient {
             closed: false,
             timeout,
             deadline: None,
+            batch_limits: None,
         })
     }
 
@@ -275,6 +338,105 @@ impl TuberClient {
             Some(put) => Ok(put),
             None => Err(self.refusal(line).await),
         }
+    }
+
+    /// The server's `put-batch` limits, or `None` when it has no `put-batch`:
+    /// beanstalkd, or tuber before 0.18.0. Read from `stats` the first time,
+    /// then remembered for the connection.
+    pub async fn put_batch_limits(&mut self) -> Result<Option<PutBatchLimits>> {
+        if let Some(limits) = self.batch_limits {
+            return Ok(limits);
+        }
+        let stats = self.stats().await?;
+        let limits = (stats.max_put_batch > 0).then_some(PutBatchLimits {
+            jobs: stats.max_put_batch as usize,
+            frame_bytes: stats.max_put_batch_bytes as usize,
+            body_bytes: stats.max_job_size as usize,
+        });
+        self.batch_limits = Some(limits);
+        Ok(limits)
+    }
+
+    /// Put `jobs` into the currently used tube with one `put-batch` command
+    /// (tuber 0.18.0): one round trip, and under `--sync-interval 0` one
+    /// fsync, for up to [`PutBatchLimits::jobs`] of them. They go in as if
+    /// put one after another, and the server stops at the first it refuses:
+    /// see [`PutBatch`].
+    ///
+    /// beanstalkd and older tubers would read the jobs as commands, so this
+    /// asks [`put_batch_limits`](Self::put_batch_limits) first, and on a
+    /// server without `put-batch` sends nothing and returns
+    /// [`Error::UnknownCommand`]. A batch past the limits is
+    /// [`Error::InvalidInput`], also unsent.
+    ///
+    /// An `Err` that is one of tuber's refusals (`BadFormat`, `JobTooBig` for
+    /// a body over [`PutBatchLimits::body_bytes`], …) refused the batch whole,
+    /// and nothing was put. [`Error::InternalError`] means none of the jobs
+    /// will run but some may come back after a tuber restart, as for a `put`:
+    /// retry with `idp:` keys.
+    ///
+    /// Sends: `put-batch <count> <bytes>\r\n` then per job
+    /// `<pri> <delay> <ttr> <bytes> [tags...]\r\n<data>\r\n`
+    ///
+    /// Expects: `INSERTED_BATCH <n>\r\n` then n replies as `put`'s, the last
+    /// of them a refusal when there were fewer than the jobs sent
+    pub async fn put_batch(&mut self, jobs: &[BatchJob<'_>]) -> Result<PutBatch> {
+        if jobs.is_empty() {
+            return Err(Error::InvalidInput("put-batch needs at least one job".into()));
+        }
+        let mut frame = Vec::new();
+        for job in jobs {
+            for tag in job.tags {
+                check_tag(tag)?;
+            }
+            frame.extend_from_slice(job.line().as_bytes());
+            frame.extend_from_slice(b"\r\n");
+            frame.extend_from_slice(job.body);
+            frame.extend_from_slice(b"\r\n");
+        }
+        let Some(limits) = self.put_batch_limits().await? else {
+            return Err(Error::UnknownCommand);
+        };
+        if jobs.len() > limits.jobs || frame.len() > limits.frame_bytes {
+            return Err(Error::InvalidInput(format!(
+                "a put-batch of {} jobs in {} bytes is past the server's limit of {} jobs in {} bytes",
+                jobs.len(),
+                frame.len(),
+                limits.jobs,
+                limits.frame_bytes
+            )));
+        }
+        // One buffer, so the batch goes out in one write.
+        let mut cmd = format!("put-batch {} {}\r\n", jobs.len(), frame.len()).into_bytes();
+        cmd.extend_from_slice(&frame);
+        self.send(&cmd).await?;
+
+        let line = self.read_line().await?;
+        let Some(n) = line.strip_prefix("INSERTED_BATCH ") else {
+            return Err(self.refusal(line).await);
+        };
+        let n: u64 = self.parse_field(n, &line).await?;
+        // Every job tried gets a reply, and the first is always tried.
+        if n == 0 || n > jobs.len() as u64 {
+            let msg = format!("{line:?} to a put-batch of {} jobs", jobs.len());
+            return Err(self.protocol(msg).await);
+        }
+        let mut put = Vec::with_capacity(n as usize);
+        let mut refused = None;
+        for i in 1..=n {
+            let reply = self.read_line().await?;
+            match (parse_inserted(&reply), Error::from_reply(&reply)) {
+                (Some(result), _) => put.push(result),
+                // The batch stops at a refusal, so only the last can be one.
+                (None, Some(e)) if i == n => refused = Some(e),
+                _ => return Err(self.protocol(format!("unexpected reply {reply:?} in a put-batch")).await),
+            }
+        }
+        if refused.is_none() && put.len() < jobs.len() {
+            let msg = format!("{line:?} to a put-batch of {} jobs, none refused", jobs.len());
+            return Err(self.protocol(msg).await);
+        }
+        Ok(PutBatch { put, refused })
     }
 
     /// Reserve the next job from the watched tubes, waiting as long as it
@@ -984,15 +1146,17 @@ mod tests {
                     break;
                 }
                 let line = line.trim_end().to_string();
-                // `<bytes>` is put's 5th word and schedule-put's 7th.
+                // `<bytes>` is put's 5th word and schedule-put's 7th, each
+                // body then CRLF; put-batch's 3rd, a frame with its CRLFs.
                 let bytes_at = match line.split_whitespace().next() {
-                    Some("put") => Some(4),
-                    Some("schedule-put") => Some(6),
+                    Some("put") => Some((4, 2)),
+                    Some("schedule-put") => Some((6, 2)),
+                    Some("put-batch") => Some((2, 0)),
                     _ => None,
                 };
-                if let Some(i) = bytes_at {
+                if let Some((i, crlf)) = bytes_at {
                     let n: usize = line.split_whitespace().nth(i).unwrap().parse().unwrap();
-                    let mut body = vec![0u8; n + 2];
+                    let mut body = vec![0u8; n + crlf];
                     r.read_exact(&mut body).await.unwrap();
                     body.truncate(n);
                     sent.push(line);
@@ -1540,5 +1704,126 @@ mod tests {
         );
         drop(client);
         assert_eq!(server.await.unwrap(), ["list-schedules splat"]);
+    }
+
+    /// A stats reply giving `put-batch` limits of `jobs` and `bytes`, and a
+    /// `max-job-size` of 100.
+    fn batch_stats(jobs: u32, bytes: u32) -> Vec<u8> {
+        let yaml = format!("---\nmax-job-size: 100\nmax-put-batch: {jobs}\nmax-put-batch-bytes: {bytes}\n");
+        format!("OK {}\r\n{yaml}", yaml.len()).into_bytes()
+    }
+
+    fn batch_job<'a>(body: &'a [u8], tags: &'a [String]) -> BatchJob<'a> {
+        BatchJob { priority: 10, delay: 0, ttr: 60, body, tags }
+    }
+
+    /// One command, one write: each job's line with its own fields and tags,
+    /// then its body. A dedup is a put, as for `put`.
+    #[tokio::test]
+    async fn a_put_batch_frames_every_job_and_reads_each_reply() {
+        let stats = batch_stats(1000, 16_777_216);
+        let (addr, server) =
+            converse(&[&stats, b"INSERTED_BATCH 3\r\nINSERTED 41\r\nINSERTED 9 READY\r\nINSERTED 43"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let grp = ["grp:b1".to_string()];
+        let jobs = [
+            batch_job(b"one", &grp),
+            BatchJob { priority: 5, delay: 30, ttr: 120, body: b"", tags: &[] },
+            batch_job(b"three", &grp),
+        ];
+        let frame_len: usize = jobs.iter().map(BatchJob::frame_len).sum();
+        let done = c.put_batch(&jobs).await.unwrap();
+
+        assert_eq!(done.put.iter().map(|p| p.id).collect::<Vec<_>>(), [41, 9, 43]);
+        assert!(done.put[1].is_duplicate());
+        assert!(done.refused.is_none());
+        drop(c);
+        let frame = "10 0 60 3 grp:b1\r\none\r\n5 30 120 0\r\n\r\n10 0 60 5 grp:b1\r\nthree\r\n";
+        assert_eq!(frame.len(), frame_len);
+        assert_eq!(server.await.unwrap(), ["stats", &format!("put-batch 3 {frame_len}"), frame]);
+    }
+
+    /// The server stops at the first job it refuses. What got in is the
+    /// batch's first jobs, and the refusal says why the next one didn't.
+    #[tokio::test]
+    async fn a_put_batch_stops_at_the_first_job_refused() {
+        let stats = batch_stats(1000, 16_777_216);
+        let (addr, _server) = converse(&[&stats, b"INSERTED_BATCH 2\r\nINSERTED 41\r\nOUT_OF_MEMORY"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let jobs = [batch_job(b"a", &[]), batch_job(b"b", &[]), batch_job(b"c", &[])];
+        let done = c.put_batch(&jobs).await.unwrap();
+        assert_eq!(done.put.len(), 1);
+        assert!(matches!(done.refused, Some(Error::OutOfMemory)), "{:?}", done.refused);
+    }
+
+    /// A frame refused whole puts nothing, and the connection goes on: the
+    /// frame's length told the server where the next command starts.
+    #[tokio::test]
+    async fn a_put_batch_refused_whole_leaves_the_connection_usable() {
+        let stats = batch_stats(1000, 16_777_216);
+        let (addr, server) = converse(&[&stats, b"JOB_TOO_BIG", b"INSERTED_BATCH 1\r\nINSERTED 7"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let err = c.put_batch(&[batch_job(b"too big", &[])]).await.unwrap_err();
+        assert!(matches!(err, Error::JobTooBig), "{err:?}");
+        let done = c.put_batch(&[batch_job(b"ok", &[])]).await.unwrap();
+        assert_eq!(done.put[0].id, 7);
+        drop(c);
+        let sent = server.await.unwrap();
+        // The limits were asked once, for both batches.
+        assert_eq!(sent.iter().filter(|l| *l == "stats").count(), 1, "{sent:?}");
+    }
+
+    /// beanstalkd answers put-batch UNKNOWN_COMMAND and then reads the frame
+    /// as commands, so a body could run as one. Nothing is sent to a server
+    /// whose stats don't offer put-batch.
+    #[tokio::test]
+    async fn a_put_batch_sends_nothing_to_a_server_without_it() {
+        let (addr, server) = converse(&[b"OK 18\r\n---\nversion: 1.13\n"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        assert_eq!(c.put_batch_limits().await.unwrap(), None);
+        let err = c.put_batch(&[batch_job(b"delete 1", &[])]).await.unwrap_err();
+        assert!(matches!(err, Error::UnknownCommand), "{err:?}");
+        drop(c);
+        assert_eq!(server.await.unwrap(), ["stats"]);
+    }
+
+    /// Too many jobs, too big a frame, a tag that would break the line, or
+    /// no jobs at all: refused before the batch is sent.
+    #[tokio::test]
+    async fn a_put_batch_past_the_limits_is_refused_unsent() {
+        let stats = batch_stats(2, 40);
+        let (addr, server) = converse(&[&stats]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let three = [batch_job(b"a", &[]), batch_job(b"b", &[]), batch_job(b"c", &[])];
+        assert!(matches!(c.put_batch(&three).await, Err(Error::InvalidInput(_))));
+        let big = [batch_job(&[b'x'; 30], &[])];
+        assert!(matches!(c.put_batch(&big).await, Err(Error::InvalidInput(_))));
+        let bad_tag = ["grp:two words".to_string()];
+        assert!(matches!(c.put_batch(&[batch_job(b"a", &bad_tag)]).await, Err(Error::InvalidInput(_))));
+        assert!(matches!(c.put_batch(&[]).await, Err(Error::InvalidInput(_))));
+        drop(c);
+        assert_eq!(server.await.unwrap(), ["stats"]);
+    }
+
+    /// Replies this client can't square with the batch it sent: more than
+    /// the jobs, none at all, fewer with no refusal, or a refusal before the
+    /// last. Each closes the connection.
+    #[tokio::test]
+    async fn a_put_batch_reply_that_does_not_fit_the_batch_is_a_protocol_error() {
+        for bad in [
+            &b"INSERTED_BATCH 3\r\nINSERTED 1\r\nINSERTED 2\r\nINSERTED 3"[..],
+            b"INSERTED_BATCH 0",
+            b"INSERTED_BATCH 1\r\nINSERTED 1",
+            b"INSERTED_BATCH 2\r\nDRAINING\r\nINSERTED 2",
+            b"INSERTED_BATCH 2\r\nINSERTED 1\r\nUSING x",
+        ] {
+            let stats = batch_stats(1000, 16_777_216);
+            let (addr, _server) = converse(&[&stats, bad, b"OK 4\r\n---\n"]).await;
+            let mut c = TuberClient::connect(&addr).await.unwrap();
+            let what = String::from_utf8_lossy(bad);
+            let err = c.put_batch(&[batch_job(b"a", &[]), batch_job(b"b", &[])]).await.unwrap_err();
+            assert!(matches!(err, Error::Protocol(_)), "{what}: {err:?}");
+            assert!(matches!(c.stats().await, Err(Error::Closed)), "{what}: the next command ran");
+        }
     }
 }

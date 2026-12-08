@@ -41,7 +41,7 @@ mod name;
 pub mod parse;
 pub mod schedule;
 
-pub use client::{Job, PutResult, ReserveMode, Reserved, TuberClient};
+pub use client::{BatchJob, Job, PutBatch, PutBatchLimits, PutResult, ReserveMode, Reserved, TuberClient};
 pub use name::{check_name, tag};
 pub use error::{Error, Result};
 

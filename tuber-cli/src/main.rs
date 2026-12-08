@@ -4,8 +4,9 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use tuber_lib::schedule::{validate_sync, ScheduleEntry};
-use tuber_lib::{check_name, tag, Job, Reserved, TuberClient};
+use tuber_lib::{check_name, tag, Job, PutResult, Reserved, TuberClient};
 
+mod put_batch;
 mod schedule_file;
 
 #[derive(Parser)]
@@ -86,6 +87,54 @@ enum Command {
 
         /// Concurrency key: at most one job with this key runs at once, or N
         /// as key:N
+        #[arg(long)]
+        concurrency: Option<String>,
+    },
+
+    /// Put many jobs, up to 1000 a command, with put-batch (tuber 0.18.0)
+    ///
+    /// Each argument is a job's body, or with none, each line of stdin is,
+    /// and empty lines are skipped. Every job gets the same fields and tags.
+    /// Lines are sent in batches as they're read, within the server's
+    /// limits, so a file piped in goes in a few commands while lines written
+    /// slowly go as they come.
+    ///
+    /// The first job tuber refuses stops the run, and the jobs after it
+    /// aren't sent: `refused` is tuber's reply, and `refused_at` the line or
+    /// argument, counting from 1, that nothing from was put. A line over the
+    /// server's max-job-size stops it as JOB_TOO_BIG, unsent. Against
+    /// beanstalkd or a tuber without put-batch, nothing is put
+    /// (UNKNOWN_COMMAND): use put for each job.
+    PutBatch {
+        /// Job bodies (one per line of stdin if none are given)
+        bodies: Vec<std::ffi::OsString>,
+
+        /// Tube to use (default: "default")
+        #[arg(long, default_value = "default")]
+        tube: String,
+
+        /// Job priority (0 is highest; the default is tuber-gem's)
+        #[arg(long, default_value_t = schedule_file::DEFAULT_PRI)]
+        priority: u32,
+
+        /// Delay in seconds before the jobs become ready
+        #[arg(long, default_value_t = schedule_file::DEFAULT_DELAY)]
+        delay: u32,
+
+        /// Time-to-run in seconds
+        #[arg(long, default_value_t = schedule_file::DEFAULT_TTR)]
+        ttr: u32,
+
+        /// Add every job to a named group (for fan-out/fan-in)
+        #[arg(long)]
+        group: Option<String>,
+
+        /// Hold every job until the named group completes
+        #[arg(long)]
+        after: Option<String>,
+
+        /// Concurrency key the jobs share: at most one runs at once, or N as
+        /// key:N
         #[arg(long)]
         concurrency: Option<String>,
     },
@@ -387,24 +436,14 @@ fn prepare(command: &Command) -> anyhow::Result<Input> {
                     None => tag::idp(key)?,
                 });
             }
-            if let Some(g) = group {
-                tags.push(tag::group(g)?);
-            }
-            if let Some(a) = after {
-                tags.push(tag::after(a)?);
-            }
-            if let Some(c) = concurrency {
-                tags.push(match c.rsplit_once(':') {
-                    Some((key, limit)) => {
-                        let limit = limit.parse().map_err(|_| {
-                            Failure::Usage(format!("--concurrency {c}: the limit after the colon must be a number"))
-                        })?;
-                        tag::concurrency_limit(key, limit)?
-                    }
-                    None => tag::concurrency(c)?,
-                });
-            }
+            tags.extend(group_tags(group, after, concurrency)?);
             return Ok(Input::Put { tags });
+        }
+        // No --idempotent: one key on every job would put the first and
+        // dedup the rest against it.
+        Command::PutBatch { tube, group, after, concurrency, .. } => {
+            check_name("tube name", tube)?;
+            return Ok(Input::Put { tags: group_tags(group, after, concurrency)? });
         }
         Command::ScheduleSync { owner, file, allow_empty } => {
             let json = if file == "-" {
@@ -429,6 +468,34 @@ fn prepare(command: &Command) -> anyhow::Result<Input> {
         _ => {}
     }
     Ok(Input::None)
+}
+
+/// The `grp:`, `aft:` and `con:` tags of `--group`, `--after` and
+/// `--concurrency`, which put and put-batch share.
+fn group_tags(
+    group: &Option<String>,
+    after: &Option<String>,
+    concurrency: &Option<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut tags = Vec::new();
+    if let Some(g) = group {
+        tags.push(tag::group(g)?);
+    }
+    if let Some(a) = after {
+        tags.push(tag::after(a)?);
+    }
+    if let Some(c) = concurrency {
+        tags.push(match c.rsplit_once(':') {
+            Some((key, limit)) => {
+                let limit = limit.parse().map_err(|_| {
+                    Failure::Usage(format!("--concurrency {c}: the limit after the colon must be a number"))
+                })?;
+                tag::concurrency_limit(key, limit)?
+            }
+            None => tag::concurrency(c)?,
+        });
+    }
+    Ok(tags)
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
@@ -476,20 +543,39 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     res.id
                 );
             }
-            let mut json = serde_json::json!({ "id": res.id });
-            // idp: key matched -- nothing was enqueued, id is the existing job.
-            if let Some(state) = res.existing_state {
-                json["duplicate"] = true.into();
-                json["state"] = state.into();
+            output(&cli.format, &put_json(&res))?;
+        }
+
+        Command::PutBatch { bodies, tube, priority, delay, ttr, .. } => {
+            let Input::Put { tags } = input else { unreachable!("prepare builds a put's tags") };
+            // Before reading stdin, so a server without put-batch fails at once.
+            let Some(limits) = client.put_batch_limits().await? else {
+                return Err(anyhow::Error::new(tuber_lib::Error::UnknownCommand)
+                    .context("the server has no put-batch (beanstalkd, or tuber before 0.18.0): use put"));
+            };
+            client.use_tube(&tube).await?;
+            let mut bodies = match bodies.is_empty() {
+                true => put_batch::Bodies::stdin(),
+                false => put_batch::Bodies::args(bodies),
+            };
+            let fields = put_batch::Fields { priority, delay, ttr, tags: &tags };
+            let ran = put_batch::run(&mut client, &mut bodies, limits, &fields).await;
+
+            let jobs: Vec<_> = ran.put.iter().map(put_json).collect();
+            let mut json = serde_json::json!({ "put": jobs.len(), "jobs": jobs });
+            if let Some((at, err)) = &ran.refused {
+                json["refused"] = err.reply().unwrap_or("ERROR").into();
+                json["refused_at"] = (*at).into();
             }
-            if let Some(pri) = res.raised_pri {
-                json["raised_pri"] = pri.into();
-            }
-            // beanstalkd out of memory: queued, but buried until kicked.
-            if res.buried {
-                json["buried"] = true.into();
-            }
+            // What went in is reported even when the run failed part way:
+            // without it, a retry couldn't tell which jobs not to send again.
             output(&cli.format, &json)?;
+            if let Some(err) = ran.failed {
+                return Err(err);
+            }
+            if ran.refused.is_some() {
+                return Ok(ExitCode::from(exit::REFUSED));
+            }
         }
 
         Command::Reserve { timeout, tube } => {
@@ -630,6 +716,24 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+/// A put's outcome as JSON: the job's id, and what else the reply said.
+fn put_json(res: &PutResult) -> serde_json::Value {
+    let mut json = serde_json::json!({ "id": res.id });
+    // idp: key matched -- nothing was enqueued, id is the existing job.
+    if let Some(state) = &res.existing_state {
+        json["duplicate"] = true.into();
+        json["state"] = state.as_str().into();
+    }
+    if let Some(pri) = res.raised_pri {
+        json["raised_pri"] = pri.into();
+    }
+    // beanstalkd out of memory: queued, but buried until kicked.
+    if res.buried {
+        json["buried"] = true.into();
+    }
+    json
 }
 
 /// A job as JSON: its body as a string when it is UTF-8, and otherwise as

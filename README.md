@@ -52,6 +52,11 @@ tuber-cli put --tube work --after batch-1 "cleanup"
 tuber-cli put --tube work --concurrency user-42 "resize avatar"
 tuber-cli put --tube work --concurrency user-42:3 "resize avatar"   # up to 3 at once
 
+# Many jobs, up to 1000 a command (tuber 0.18.0): one job per line of stdin,
+# or per argument
+tuber-cli put-batch --tube thumbs < jobs.txt
+tuber-cli put-batch --tube work --group batch-1 "shard 1" "shard 2" "shard 3"
+
 # Reserve a job
 tuber-cli reserve --timeout 5
 
@@ -101,6 +106,30 @@ its job), but warns on stderr: nothing was queued, and nothing runs until that
 job is kicked, so a put from cron that keeps hitting it would otherwise drop
 its work without a word.
 
+`put-batch` sends stdin's lines (empty ones skipped) or its arguments with
+tuber's `put-batch`, in batches cut to the limits the server's `stats`
+reports, so 20,000 lines go in 20 commands. Lines are sent as they're read: a
+batch is what's already buffered when its first line arrives, so a slow
+producer piped in isn't held up. Every job gets the same fields and
+`--group`, `--after` and `--concurrency` tags; there's no `--idempotent`,
+since one key would put the first job and dedup the rest. It prints the ids of
+the jobs put, in order:
+
+```json
+{ "jobs": [{ "id": 41 }, { "id": 42 }, { "id": 43 }], "put": 3 }
+```
+
+Like the server, it stops at the first job refused, so what went in is always
+the first jobs. It adds `refused`, tuber's reply, and `refused_at`, the line or
+argument, counting from 1, that nothing from was put, and exits 5;
+`tail -n +<refused_at>` resumes a file. A line over the server's
+`max-job-size` stops it as `JOB_TOO_BIG` without being sent, since tuber would
+refuse its whole batch without saying which line. If the connection fails part
+way, the jobs confirmed so far are still printed before the error. Against
+beanstalkd or a tuber before 0.18.0 nothing is sent, not even a `use`, and it
+exits 5 with `UNKNOWN_COMMAND`: beanstalkd would read the batch's lines as
+commands.
+
 ### Errors and exit codes
 
 A failure prints one JSON object on stderr — `{"error": "NOT_FOUND",
@@ -115,7 +144,7 @@ code says which kind of failure it was:
 | 2 | `INVALID_INPUT` | Bad arguments, refused before anything was sent |
 | 3 | `NOT_FOUND` | No such job, tube or schedule entry; also `delete-batch` when any id wasn't found |
 | 4 | `TIMED_OUT`, `DEADLINE_SOON` | A reserve that got no job |
-| 5 | `DRAINING`, `OUT_OF_MEMORY`, `BAD_SCHEDULE`, … | Tuber refused the command |
+| 5 | `DRAINING`, `OUT_OF_MEMORY`, `BAD_SCHEDULE`, … | Tuber refused the command; also `put-batch` when a job was refused (its output says which) |
 | 6 | `UNREACHABLE`, `NO_REPLY`, `PROTOCOL_ERROR` | No server, or it stopped answering (30s) or made no sense |
 
 ### Recurring schedules
@@ -380,6 +409,12 @@ loop {
     }
 }
 ```
+
+`put_batch` puts up to 1000 jobs with one command, each a `BatchJob` with its
+own fields and tags, and returns the results of those put and, if one was
+refused, why: the server stops there. `put_batch_limits` gives the server's
+limits, and `None` from beanstalkd or a tuber before 0.18.0, where
+`put_batch` sends nothing and returns `UnknownCommand`.
 
 Errors are `tuber_lib::Error`. Tuber's refusals (`NotFound`, `Draining`,
 `InternalError`, …) leave the connection usable. An I/O error, a timeout (30
