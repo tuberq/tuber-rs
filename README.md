@@ -324,11 +324,20 @@ keeps meaning one address to all of them. A `TUBER_URLS` that is set but empty
 is passed over, as a blank `TUBER_URL` is.
 
 The top bar's title becomes a numbered list of the servers, in the order given,
-with the one on screen in bold:
+with the one on screen in bold. Each is called by the name it reports (`--name`
+or `TUBER_NAME` on the server), and the line under the title gives the address
+of the one on screen:
 
 ```
- tuber-tui v0.24.0  1 hetz01:11300 │ 2 hetz02:11300 │ 3 staging:11300
+ tuber-tui v0.24.0  1 booko │ 2 gr │ 3 c2a2-tuber │ 4 hetz01:11332
+ tuber 0.19.0 — misc01:11300 | up 17h 2m | conns: 155 ...
 ```
+
+A server is called by its address instead before its first `stats`, when it
+has no name, or when another server you're watching reports the same name, so
+no two entries look alike; the line under the title then gives the name, if it
+has one. A disconnected server keeps the name it last reported. A name longer
+than 16 characters is cut, with an ellipsis.
 
 Every server is polled all the time, not only the one on screen, so switching
 shows its rates at once. A server off screen is dimmed while it is healthy, and
@@ -338,7 +347,8 @@ level. Each server keeps its own cursor; the sort and the empty-tube toggle are
 shared. A prompt stays with the server it was opened on, so the switching keys
 do nothing while one is open, and a command's result that arrives after you
 have switched away is prefixed with the server it came from. Short of room, the
-list drops the port when every server shares it, then the version.
+list drops the port when every server called by its address shares it, then the
+version.
 
 ### Layout
 
@@ -402,12 +412,13 @@ much memory and disk is left. CPU, RSS, the WAL and TOAST breakdowns and the
 server-wide job counts all moved to the `server` row and its pane, which is
 where there is room for them.
 
-The frame is titled with the address the client dialled. That is deliberate: the
-`host` line in the server's pane is the server's *own* view of where it is
-running — `hostname`, `os` and `platform` straight from `stats` — and inside a
-container `hostname` is the container ID, so it identifies the container rather
-than the machine. Set `--hostname` on the container, or give the server a `name`,
-if you want that line to say something recognisable.
+The frame is titled with the server's name, and without one with the address the
+client dialled, which is otherwise on the line under the title. That is
+deliberate: the `host` line in the server's pane is the server's *own* view of
+where it is running — `hostname`, `os` and `platform` straight from `stats` — and
+inside a container `hostname` is the container ID, so it identifies the
+container rather than the machine. Set `--hostname` on the container if you want
+that line to say something recognisable.
 
 On a narrow terminal the bar gives way first, then the timing suffix, then the
 name truncates. The counts and the total are the only numbers on a row that
