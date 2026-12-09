@@ -18,14 +18,16 @@ use tuber_lib::model::Snapshot;
 #[derive(Parser)]
 #[command(name = "tuber-tui", version, about = "TUI dashboard for tuber job queue")]
 struct Cli {
-    /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-    /// $BEANSTALKD_URL, then localhost:11300]
+    /// Server addresses [host][:port], one per server to watch; ←/→ or 1-9
+    /// switch between them [default: $TUBER_URLS, a list; else $TUBER_URL,
+    /// $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
     #[arg(value_name = "HOST")]
-    host: Option<String>,
+    hosts: Vec<String>,
 
-    /// Server address, as tuber-cli takes it; the same as HOST
-    #[arg(short, long, value_name = "ADDR", conflicts_with = "host")]
-    addr: Option<String>,
+    /// Server address, as tuber-cli takes it; the same as HOST, and may be
+    /// repeated
+    #[arg(short, long, value_name = "ADDR", conflicts_with = "hosts")]
+    addr: Vec<String>,
 
     /// Poll interval in seconds
     #[arg(short, long, default_value = "1.5", value_parser = parse_interval)]
@@ -42,15 +44,54 @@ fn parse_interval(s: &str) -> Result<Duration, String> {
 }
 
 impl Cli {
-    fn addr(self) -> Option<String> {
-        self.addr.or(self.host)
+    /// The addresses as given, in order. Empty when none was, which leaves the
+    /// choice to the environment.
+    fn addrs(self) -> Vec<String> {
+        match self.addr.is_empty() {
+            true => self.hosts,
+            false => self.addr,
+        }
     }
 }
 
+/// The env var listing several servers to watch at once, read before the
+/// single-server ones in [`tuber_lib::ADDR_ENV_VARS`]. tuber-tui's alone: the
+/// other clients talk to one server, and `TUBER_URL` keeps meaning one address
+/// to all of them.
+const ADDRS_ENV_VAR: &str = "TUBER_URLS";
+
+/// The servers to watch, each address completed as tuber-cli completes one.
+/// Never empty.
+///
+/// The addresses given, else those `listed` (the value of [`ADDRS_ENV_VAR`]),
+/// else the one server the single-server env vars name. A list with nothing in
+/// it is passed over as a blank single-server var is.
+fn resolve_addrs(given: Vec<String>, listed: Option<String>) -> Vec<String> {
+    let addrs = match given.is_empty() {
+        true => listed.as_deref().map(split_addrs).unwrap_or_default(),
+        false => given,
+    };
+    match addrs.is_empty() {
+        true => vec![tuber_lib::server_addr(None)],
+        false => addrs.iter().map(|a| tuber_lib::resolve_addr(Some(a))).collect(),
+    }
+}
+
+/// The addresses in a list, separated by commas, whitespace or both. No
+/// address holds either, so `a,b`, `a b` and `a, b` all mean the same two.
+fn split_addrs(list: &str) -> Vec<String> {
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|a| !a.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What the background tasks report. A server's messages carry its index in
+/// [`App::servers`], since every server is polled at once.
 enum PollMsg {
-    Snapshot(Box<Snapshot>),
-    Error(String),
-    Status { msg: String, error: bool },
+    Snapshot(usize, Box<Snapshot>),
+    Error(usize, String),
+    Status { server: usize, msg: String, error: bool },
     /// The system appearance changed, and the terminal is taken to have
     /// followed it.
     Background(theme::Background),
@@ -99,6 +140,21 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         }
         KeyCode::Down | KeyCode::Char('j') => {
             app.move_selection(1);
+            Action::None
+        }
+        // Reached only outside a prompt, which swallows every key above: a
+        // prompt belongs to the server it was opened on.
+        KeyCode::Left | KeyCode::Char('h') => {
+            app.cycle_server(-1);
+            Action::None
+        }
+        KeyCode::Right | KeyCode::Char('l') => {
+            app.cycle_server(1);
+            Action::None
+        }
+        // Numbered as in the server list, from 1.
+        KeyCode::Char(c @ '1'..='9') => {
+            app.switch_server(c as usize - '1' as usize);
             Action::None
         }
         KeyCode::Char('s') => {
@@ -290,10 +346,10 @@ async fn run_command(client: &mut TuberClient, command: &Command) -> tuber_lib::
     }
 }
 
-/// Issue a command on its own short-lived connection, then refresh from the
-/// same connection so the result shows immediately instead of waiting out the
-/// poll interval.
-fn spawn_command(addr: String, command: Command, tx: mpsc::Sender<PollMsg>) {
+/// Issue a command to server `server` on its own short-lived connection, then
+/// refresh from the same connection so the result shows immediately instead of
+/// waiting out the poll interval.
+fn spawn_command(server: usize, addr: String, command: Command, tx: mpsc::Sender<PollMsg>) {
     tokio::spawn(async move {
         let result: tuber_lib::Result<(String, Snapshot)> = async {
             let mut client = TuberClient::connect(&addr).await?;
@@ -304,12 +360,44 @@ fn spawn_command(addr: String, command: Command, tx: mpsc::Sender<PollMsg>) {
 
         let (msg, error) = match result {
             Ok((msg, snap)) => {
-                let _ = tx.send(PollMsg::Snapshot(Box::new(snap))).await;
+                let _ = tx.send(PollMsg::Snapshot(server, Box::new(snap))).await;
                 (msg, false)
             }
             Err(e) => (format!("{}: {e}", command.tube()), true),
         };
-        let _ = tx.send(PollMsg::Status { msg, error }).await;
+        let _ = tx.send(PollMsg::Status { server, msg, error }).await;
+    });
+}
+
+/// Poll server `server` at `addr` every `interval`, reconnecting when the
+/// connection fails, until the app goes away.
+fn spawn_poller(server: usize, addr: String, interval: Duration, tx: mpsc::Sender<PollMsg>) {
+    tokio::spawn(async move {
+        loop {
+            match TuberClient::connect(&addr).await {
+                Ok(mut client) => loop {
+                    match client.fetch_snapshot().await {
+                        Ok(snap) => {
+                            if tx.send(PollMsg::Snapshot(server, Box::new(snap))).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(PollMsg::Error(server, e.to_string())).await;
+                            break; // reconnect
+                        }
+                    }
+                    tokio::time::sleep(interval).await;
+                },
+                Err(e) => {
+                    let msg = format!("Connect failed: {e}");
+                    if tx.send(PollMsg::Error(server, msg)).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            }
+        }
     });
 }
 
@@ -340,7 +428,7 @@ async fn main() -> anyhow::Result<()> {
     // terminal is taken over.
     let cli = Cli::parse();
     let interval = cli.interval;
-    let addr = tuber_lib::server_addr(cli.addr().as_deref());
+    let addrs = resolve_addrs(cli.addrs(), std::env::var(ADDRS_ENV_VAR).ok());
 
     // try_init enters raw mode and the alternate screen, and installs a panic
     // hook that undoes both; restore undoes them on every other way out.
@@ -354,18 +442,19 @@ async fn main() -> anyhow::Result<()> {
     // nothing is sent to one that is not there. Asked before `run`, because
     // once crossterm is reading input it would take the reply for keypresses.
     let terminal_background = theme::ask_terminal();
-    let result = run(&mut terminal, addr, interval, terminal_background).await;
+    let result = run(&mut terminal, addrs, interval, terminal_background).await;
     ratatui::restore();
     result
 }
 
 async fn run(
     terminal: &mut DefaultTerminal,
-    addr: String,
+    addrs: Vec<String>,
     interval: Duration,
     terminal_background: Option<theme::Background>,
 ) -> anyhow::Result<()> {
-    let (tx, mut rx) = mpsc::channel::<PollMsg>(4);
+    // Room for a poll from each server before a sender has to wait.
+    let (tx, mut rx) = mpsc::channel::<PollMsg>(4 * addrs.len());
 
     let (background, follow_os) =
         theme::starting_point(terminal_background, theme::os_appearance().await);
@@ -373,38 +462,11 @@ async fn run(
         spawn_appearance_watcher(background, tx.clone());
     }
 
-    // Kept for command dispatch and for display; the poller takes its own copies.
-    let cmd_addr = addr.clone();
-    let addr_label = addr.clone();
-    let cmd_tx = tx.clone();
+    for (server, addr) in addrs.iter().enumerate() {
+        spawn_poller(server, addr.clone(), interval, tx.clone());
+    }
 
-    // Poller task
-    tokio::spawn(async move {
-        loop {
-            match TuberClient::connect(&addr).await {
-                Ok(mut client) => loop {
-                    match client.fetch_snapshot().await {
-                        Ok(snap) => {
-                            if tx.send(PollMsg::Snapshot(Box::new(snap))).await.is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(PollMsg::Error(e.to_string())).await;
-                            break; // reconnect
-                        }
-                    }
-                    tokio::time::sleep(interval).await;
-                },
-                Err(e) => {
-                    let _ = tx.send(PollMsg::Error(format!("Connect failed: {e}"))).await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
-        }
-    });
-
-    let mut app = App::new(addr_label);
+    let mut app = App::new(addrs);
     app.background = background;
     let mut event_stream = EventStream::new();
 
@@ -415,9 +477,9 @@ async fn run(
         tokio::select! {
             Some(msg) = rx.recv() => {
                 match msg {
-                    PollMsg::Snapshot(snap) => app.update(*snap),
-                    PollMsg::Error(e) => app.set_error(e),
-                    PollMsg::Status { msg, error } => app.set_status(msg, error),
+                    PollMsg::Snapshot(server, snap) => app.update(server, *snap),
+                    PollMsg::Error(server, e) => app.set_error(server, e),
+                    PollMsg::Status { server, msg, error } => app.set_status_for(server, msg, error),
                     PollMsg::Background(background) => app.background = background,
                 }
                 terminal.draw(|f| ui::render(f, &app))?;
@@ -430,9 +492,15 @@ async fn run(
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         match handle_key(&mut app, key) {
                             Action::Quit => break,
-                            Action::Run(command) => {
-                                spawn_command(cmd_addr.clone(), command, cmd_tx.clone());
-                            }
+                            // The server on screen: a prompt cannot be carried
+                            // to another, so it is the one the command was
+                            // asked of.
+                            Action::Run(command) => spawn_command(
+                                app.active,
+                                app.server().addr.clone(),
+                                command,
+                                tx.clone(),
+                            ),
                             Action::None => {}
                         }
                         true
@@ -459,8 +527,8 @@ mod tests {
     use app::{FlushScope, Selection};
     use crossterm::event::KeyModifiers;
 
-    fn cli_addr(args: &[&str]) -> Result<Option<String>, clap::Error> {
-        Cli::try_parse_from(std::iter::once("tuber-tui").chain(args.iter().copied())).map(|c| c.addr())
+    fn cli_addrs(args: &[&str]) -> Result<Vec<String>, clap::Error> {
+        Cli::try_parse_from(std::iter::once("tuber-tui").chain(args.iter().copied())).map(|c| c.addrs())
     }
 
     /// `Duration::from_secs_f64` panics on a negative, NaN or huge interval,
@@ -481,16 +549,150 @@ mod tests {
     /// beside the bare HOST.
     #[test]
     fn the_address_is_a_bare_host_or_addr_as_in_tuber_cli() {
-        assert_eq!(cli_addr(&[]).unwrap(), None);
-        assert_eq!(cli_addr(&["hetz01:11331"]).unwrap().as_deref(), Some("hetz01:11331"));
-        assert_eq!(cli_addr(&["--addr", "hetz01:11331"]).unwrap().as_deref(), Some("hetz01:11331"));
-        assert_eq!(cli_addr(&["-a", ":11301", "-i", "0.5"]).unwrap().as_deref(), Some(":11301"));
+        assert_eq!(cli_addrs(&[]).unwrap(), Vec::<String>::new());
+        assert_eq!(cli_addrs(&["hetz01:11331"]).unwrap(), ["hetz01:11331"]);
+        assert_eq!(cli_addrs(&["--addr", "hetz01:11331"]).unwrap(), ["hetz01:11331"]);
+        assert_eq!(cli_addrs(&["-a", ":11301", "-i", "0.5"]).unwrap(), [":11301"]);
+    }
+
+    /// Several servers, in the order given: that order is their numbering.
+    #[test]
+    fn several_servers_keep_their_order() {
+        assert_eq!(cli_addrs(&["hetz02", "hetz01", "-i", "2"]).unwrap(), ["hetz02", "hetz01"]);
+        assert_eq!(cli_addrs(&["-a", "hetz02", "--addr", "hetz01"]).unwrap(), ["hetz02", "hetz01"]);
     }
 
     #[test]
     fn a_host_and_addr_together_are_refused() {
-        let err = cli_addr(&["hetz01:11331", "--addr", "hetz01:11300"]).unwrap_err();
+        let err = cli_addrs(&["hetz01:11331", "--addr", "hetz01:11300"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    fn strings(addrs: &[&str]) -> Vec<String> {
+        addrs.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Each address is completed as tuber-cli would complete it.
+    #[test]
+    fn every_given_address_is_resolved() {
+        assert_eq!(
+            resolve_addrs(strings(&["hetz01", ":11301"]), None),
+            ["hetz01:11300", "localhost:11301"]
+        );
+        assert_eq!(resolve_addrs(Vec::new(), None).len(), 1, "no address still means one server");
+    }
+
+    /// `TUBER_URLS` stands in for the arguments, in its own order, and the
+    /// arguments win when there are both.
+    #[test]
+    fn tuber_urls_lists_the_servers_when_none_are_given() {
+        let listed = Some("misc01:11300,hetz01".to_string());
+        assert_eq!(resolve_addrs(Vec::new(), listed.clone()), ["misc01:11300", "hetz01:11300"]);
+        assert_eq!(resolve_addrs(strings(&["staging"]), listed), ["staging:11300"]);
+    }
+
+    #[test]
+    fn a_list_may_use_commas_spaces_or_both() {
+        for list in ["a,b", "a b", "a, b", " a ,\tb, ", "a,,b"] {
+            assert_eq!(split_addrs(list), ["a", "b"], "{list:?}");
+        }
+    }
+
+    /// Set but empty is passed over, as a blank `TUBER_URL` is.
+    #[test]
+    fn a_blank_tuber_urls_falls_through() {
+        for blank in ["", "  ", " , ,"] {
+            assert_eq!(resolve_addrs(Vec::new(), Some(blank.to_string())).len(), 1, "{blank:?}");
+        }
+    }
+
+    /// Two servers with different tubes, the first on screen.
+    fn two_servers() -> App {
+        let mut app = App::new(vec!["hetz01:11300".to_string(), "hetz02:11300".to_string()]);
+        for (server, name) in [(0, "q"), (1, "other")] {
+            app.update(
+                server,
+                Snapshot {
+                    server: tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
+                    tubes: vec![tube(name, 0, 0, 0, 3)],
+                    fetched_at: std::time::Instant::now(),
+                },
+            );
+        }
+        app
+    }
+
+    #[test]
+    fn arrows_and_vim_keys_switch_servers_and_wrap() {
+        let mut app = two_servers();
+        for (key, expected) in [
+            (KeyCode::Right, 1),
+            (KeyCode::Right, 0),
+            (KeyCode::Left, 1),
+            (KeyCode::Char('h'), 0),
+            (KeyCode::Char('l'), 1),
+        ] {
+            assert_eq!(press(&mut app, key), Action::None);
+            assert_eq!(app.active, expected, "after {key:?}");
+        }
+    }
+
+    #[test]
+    fn number_keys_jump_to_a_server_and_ignore_missing_ones() {
+        let mut app = two_servers();
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.active, 1);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.active, 0);
+        press(&mut app, KeyCode::Char('9'));
+        assert_eq!(app.active, 0, "there is no ninth server");
+    }
+
+    /// The cursor is the server's own: each lands on its own first tube, and
+    /// keeps its place across a switch.
+    #[test]
+    fn each_server_keeps_its_own_cursor() {
+        let mut app = two_servers();
+        assert_eq!(app.server().selected, Some(Selection::Tube("q".to_string())));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.server().selected, Some(Selection::Server));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.server().selected, Some(Selection::Tube("other".to_string())));
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.server().selected, Some(Selection::Server), "lost its place");
+    }
+
+    /// A prompt is for the server it was opened on, so it cannot be carried to
+    /// another: ← and → are just keys it does not take.
+    #[test]
+    fn an_open_prompt_pins_the_server() {
+        let mut app = two_servers();
+        press(&mut app, KeyCode::Char('K'));
+        assert!(prompt(&app).is_some(), "the kick prompt did not open");
+        for key in [KeyCode::Right, KeyCode::Left, KeyCode::Char('2')] {
+            press(&mut app, key);
+            assert_eq!(app.active, 0, "{key:?} switched servers under a prompt");
+        }
+    }
+
+    /// A poll from a server out of view updates that server and nothing on
+    /// screen.
+    #[test]
+    fn a_snapshot_lands_on_its_own_server() {
+        let mut app = two_servers();
+        app.update(
+            1,
+            Snapshot {
+                server: tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
+                tubes: vec![tube("fresh", 1, 0, 0, 0)],
+                fetched_at: std::time::Instant::now(),
+            },
+        );
+        assert_eq!(app.tube_by_name("q").map(|t| t.name.as_str()), Some("q"));
+        assert!(app.tube_by_name("fresh").is_none(), "server 2's tube is on screen");
+        app.set_error(1, "Connect failed".to_string());
+        assert!(app.server().error.is_none(), "server 2's error is on screen");
+        assert!(app.servers[1].error.is_some());
     }
 
     /// A plain press. `handle_key` is only ever reached for `KeyEventKind::Press`
@@ -522,14 +724,14 @@ mod tests {
     /// A tube holding work in every state, with the cursor on it.
     fn app_on_tube() -> App {
         let mut app = app_with(vec![tube("q", 5, 12, 3, 23)]);
-        app.selected = Some(Selection::Tube("q".to_string()));
+        app.server_mut().selected = Some(Selection::Tube("q".to_string()));
         app
     }
 
     #[test]
     fn flush_refuses_the_server_row() {
         let mut app = app_on_tube();
-        app.selected = Some(Selection::Server);
+        app.server_mut().selected = Some(Selection::Server);
         assert_eq!(press(&mut app, KeyCode::Char('f')), Action::None);
         assert!(prompt(&app).is_none(), "no prompt on the server row");
         assert!(status(&app).1, "the refusal is an error");
@@ -538,7 +740,7 @@ mod tests {
     #[test]
     fn flush_refuses_a_tube_with_no_jobs() {
         let mut app = app_with(vec![tube("q", 0, 0, 0, 0)]);
-        app.selected = Some(Selection::Tube("q".to_string()));
+        app.server_mut().selected = Some(Selection::Tube("q".to_string()));
         assert_eq!(press(&mut app, KeyCode::Char('f')), Action::None);
         assert!(prompt(&app).is_none());
         // Not an error: the key worked, there is simply nothing to delete.
@@ -590,7 +792,7 @@ mod tests {
         // A tube with jobs but none buried still opens the prompt, since `all`
         // may be what is wanted — but `buried` there can only report 0.
         let mut app = app_with(vec![tube("q", 5, 0, 3, 0)]);
-        app.selected = Some(Selection::Tube("q".to_string()));
+        app.server_mut().selected = Some(Selection::Tube("q".to_string()));
 
         for buf in ["", "x", "b"] {
             press(&mut app, KeyCode::Char('f'));

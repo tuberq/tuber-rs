@@ -53,6 +53,10 @@ pub struct Status {
     pub msg: String,
     pub error: bool,
     pub at: Instant,
+    /// The server it is about, as an index into [`App::servers`]. A command's
+    /// result can land after you have switched away, and then has to say whose
+    /// it is.
+    pub server: usize,
 }
 
 /// What the cursor is on.
@@ -89,7 +93,11 @@ impl Selection {
     }
 }
 
-pub struct App {
+/// One server being watched: what it last reported, and where the cursor is on
+/// it. Every server is polled all the time, not just the one on screen, so a
+/// switch shows rates at once and the server list can flag trouble on a server
+/// you are not looking at.
+pub struct Server {
     /// The address we dialled, as resolved from the argument or the address
     /// env vars (`tuber_lib::ADDR_ENV_VARS`).
     ///
@@ -103,7 +111,32 @@ pub struct App {
     pub error: Option<String>,
     /// Selection is held by tube *name*, never row index: the list re-sorts
     /// on every poll and an index would slide onto a different tube.
+    ///
+    /// Per server, because tube names are: a cursor on `covers` here means
+    /// nothing on a server with no such tube.
     pub selected: Option<Selection>,
+}
+
+impl Server {
+    fn new(addr: String) -> Self {
+        Self {
+            addr,
+            current: None,
+            previous: None,
+            error: None,
+            selected: None,
+        }
+    }
+}
+
+pub struct App {
+    /// The servers, in the order they were given. Never empty. A server's
+    /// place in this list is its number in the server list and its number key.
+    pub servers: Vec<Server>,
+    /// The one on screen, as an index into `servers`.
+    pub active: usize,
+    // The view's settings, shared by every server: switching servers should
+    // not also change how the list is sorted or filtered.
     pub sort: SortMode,
     pub mode: Mode,
     pub hide_empty: bool,
@@ -114,13 +147,16 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(addr: String) -> Self {
+    /// An app watching `addrs`, the first on screen.
+    ///
+    /// # Panics
+    ///
+    /// When `addrs` is empty: there is always a server on screen.
+    pub fn new(addrs: Vec<String>) -> Self {
+        assert!(!addrs.is_empty(), "an app needs a server to watch");
         Self {
-            addr,
-            current: None,
-            previous: None,
-            error: None,
-            selected: None,
+            servers: addrs.into_iter().map(Server::new).collect(),
+            active: 0,
             sort: SortMode::Name,
             mode: Mode::Normal,
             // Empty tubes are hidden by default: on a real server most tubes
@@ -132,22 +168,66 @@ impl App {
         }
     }
 
-    pub fn update(&mut self, snapshot: Snapshot) {
-        self.previous = self.current.take();
-        self.current = Some(snapshot);
-        self.error = None;
-        self.reconcile_selection();
+    /// The server on screen.
+    pub fn server(&self) -> &Server {
+        &self.servers[self.active]
     }
 
-    pub fn set_error(&mut self, msg: String) {
-        self.error = Some(msg);
+    pub fn server_mut(&mut self) -> &mut Server {
+        &mut self.servers[self.active]
     }
 
+    /// Record server `index`'s latest snapshot. An index past the list is
+    /// ignored.
+    pub fn update(&mut self, index: usize, snapshot: Snapshot) {
+        let Some(server) = self.servers.get_mut(index) else {
+            return;
+        };
+        server.previous = server.current.take();
+        server.current = Some(snapshot);
+        server.error = None;
+        // The cursor is only reconciled on screen; a server out of view gets
+        // its turn when it is switched to.
+        if index == self.active {
+            self.reconcile_selection();
+        }
+    }
+
+    pub fn set_error(&mut self, index: usize, msg: String) {
+        if let Some(server) = self.servers.get_mut(index) {
+            server.error = Some(msg);
+        }
+    }
+
+    /// Put server `index` on screen. An index past the list does nothing, so
+    /// a number key with no server behind it is simply ignored.
+    pub fn switch_server(&mut self, index: usize) {
+        if index < self.servers.len() && index != self.active {
+            self.active = index;
+            self.reconcile_selection();
+        }
+    }
+
+    /// Step through the servers, wrapping at either end.
+    pub fn cycle_server(&mut self, delta: isize) {
+        let len = self.servers.len() as isize;
+        let next = (self.active as isize + delta).rem_euclid(len) as usize;
+        self.switch_server(next);
+    }
+
+    /// A message about the server on screen.
     pub fn set_status(&mut self, msg: String, error: bool) {
+        self.set_status_for(self.active, msg, error);
+    }
+
+    /// A message about server `index`, which may not be the one on screen by
+    /// the time it arrives.
+    pub fn set_status_for(&mut self, server: usize, msg: String, error: bool) {
         self.status = Some(Status {
             msg,
             error,
             at: Instant::now(),
+            server,
         });
     }
 
@@ -163,7 +243,7 @@ impl App {
     /// never disturbed — and it is where the cursor lands when there are no
     /// tubes to point at, rather than nowhere.
     pub fn reconcile_selection(&mut self) {
-        if self.selected == Some(Selection::Server) {
+        if self.server().selected == Some(Selection::Server) {
             return;
         }
         // Scoped so the borrow ends before `selected` is assigned; only the one
@@ -179,7 +259,7 @@ impl App {
             }
         };
         if let Some(selection) = replacement {
-            self.selected = Some(selection);
+            self.server_mut().selected = Some(selection);
         }
     }
 
@@ -194,12 +274,12 @@ impl App {
 
     /// Total tubes the server reported, before any filtering.
     pub fn tube_count(&self) -> usize {
-        self.current.as_ref().map_or(0, |snap| snap.tubes.len())
+        self.server().current.as_ref().map_or(0, |snap| snap.tubes.len())
     }
 
     /// Tubes matching `keep`, in display order.
     fn filtered_tubes(&self, keep: impl Fn(&TubeStats) -> bool) -> Vec<&TubeStats> {
-        let Some(snap) = &self.current else {
+        let Some(snap) = &self.server().current else {
             return Vec::new();
         };
         let mut tubes: Vec<&TubeStats> = snap.tubes.iter().filter(|t| keep(t)).collect();
@@ -246,13 +326,13 @@ impl App {
     /// encoding of "the cursor is on a real row" — callers that already hold
     /// the list should use this rather than recomputing it.
     pub fn index_of_selected(&self, tubes: &[&TubeStats]) -> Option<usize> {
-        let name = self.selected.as_ref()?.tube_name()?;
+        let name = self.server().selected.as_ref()?.tube_name()?;
         tubes.iter().position(|t| t.name == name)
     }
 
     /// True when the cursor is on the server's totals row.
     pub fn server_selected(&self) -> bool {
-        self.selected == Some(Selection::Server)
+        self.server().selected == Some(Selection::Server)
     }
 
     /// Move the cursor over the visible tubes and the server row below them,
@@ -263,7 +343,7 @@ impl App {
             let tubes = self.visible_tubes();
             // The server row is the last position, so the list is never empty.
             let server_row = tubes.len() as isize;
-            let current = match self.selected {
+            let current = match self.server().selected {
                 Some(Selection::Server) => server_row,
                 _ => self.index_of_selected(&tubes).unwrap_or(0) as isize,
             };
@@ -272,23 +352,23 @@ impl App {
                 row => Selection::Tube(tubes[row as usize].name.clone()),
             }
         };
-        self.selected = Some(next);
+        self.server_mut().selected = Some(next);
     }
 
     /// A tube's stats from the latest snapshot.
     pub fn tube_by_name(&self, name: &str) -> Option<&TubeStats> {
-        self.current.as_ref()?.tubes.iter().find(|t| t.name == name)
+        self.server().current.as_ref()?.tubes.iter().find(|t| t.name == name)
     }
 
     /// The selected tube's stats, if the cursor is on one. `None` when it is on
     /// the server row, which is what makes the tube commands refuse there.
     pub fn selected_tube(&self) -> Option<&TubeStats> {
-        self.tube_by_name(self.selected.as_ref()?.tube_name()?)
+        self.tube_by_name(self.server().selected.as_ref()?.tube_name()?)
     }
 
     /// Calculate rate (per second) of a cumulative counter between snapshots.
     pub fn rate(&self, current_val: u64, previous_val: u64) -> f64 {
-        if let (Some(cur), Some(prev)) = (&self.current, &self.previous) {
+        if let (Some(cur), Some(prev)) = (&self.server().current, &self.server().previous) {
             let elapsed = cur.fetched_at.duration_since(prev.fetched_at).as_secs_f64();
             if elapsed > 0.0 {
                 return (current_val.saturating_sub(previous_val)) as f64 / elapsed;
@@ -298,7 +378,8 @@ impl App {
     }
 
     fn previous_tube(&self, name: &str) -> Option<&TubeStats> {
-        self.previous
+        self.server()
+            .previous
             .as_ref()
             .and_then(|snap| snap.tubes.iter().find(|t| t.name == name))
     }
@@ -310,7 +391,7 @@ impl App {
 
     /// Get rates for server-level throughput counters.
     pub fn server_rates(&self) -> ServerRates {
-        let (Some(cur), Some(prev)) = (&self.current, &self.previous) else {
+        let (Some(cur), Some(prev)) = (&self.server().current, &self.server().previous) else {
             return ServerRates::default();
         };
         let (cur, prev) = (&cur.server, &prev.server);
@@ -492,8 +573,8 @@ pub mod test_support {
     }
 
     pub fn app_with(tubes: Vec<TubeStats>) -> App {
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             server: ServerStats::from_yaml("version: tuber 0.14.2\n"),
             tubes,
             fetched_at: Instant::now(),

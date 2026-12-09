@@ -216,6 +216,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Queue growth indicators
 - Buried job highlighting
 - Auto-reconnect on connection loss
+- Several servers at once, switched with `←` `→` or their number, each polled in the background so one in trouble shows in the server list while you watch another
 
 The detail pane follows the cursor. Over a tube it breaks down that tube's jobs,
 runtimes, oldest ages and clients:
@@ -252,11 +253,13 @@ tuber-tui staging.example.com    # custom host
 tuber-tui :11301                 # custom port
 tuber-tui -a :11301              # or -a/--addr, as tuber-cli takes it
 tuber-tui -i 0.5                 # faster polling (0.5s)
+tuber-tui hetz01 hetz02 staging  # several servers: 1, 2 and 3
+TUBER_URLS=misc01,hetz01 tuber-tui  # or list them in the environment
 ```
 
 | Option | Default | Description |
 |---|---|---|
-| `[HOST]` positional | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address (same lookup as tuber-cli) |
+| `[HOST]...` positional | `$TUBER_URLS`; else `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server addresses, one per server to watch (same lookup as tuber-cli). `-a/--addr` may be repeated instead |
 | `-i, --interval` | `1.5` | Poll interval in seconds, more than 0 and at most 86400 |
 
 ### Keys
@@ -264,6 +267,8 @@ tuber-tui -i 0.5                 # faster polling (0.5s)
 | Key | Action |
 |---|---|
 | `↑` `↓` / `k` `j` | Move the cursor over the tubes, then the server row |
+| `←` `→` / `h` `l` | Switch to the previous or next server, when watching more than one |
+| `1`–`9` | Switch to that server |
 | `p` | Pause the selected tube — prompts for a duration |
 | `u` | Unpause the selected tube immediately |
 | `K` | Kick the selected tube — prompts for how many jobs |
@@ -308,6 +313,32 @@ Pause durations are seconds by default, matching `tuber-cli pause --delay`.
 `0` unpauses. A paused tube carries a `PAUSED 12m` badge showing the time left,
 and stays on screen even when it has drained and empty tubes are hidden — a
 paused tube at zero is exactly the one you need to see.
+
+### Several servers
+
+Give more than one address and tuber-tui watches them all. Or list them in
+`TUBER_URLS`, separated by commas, spaces or both, which tuber-tui reads when
+no address is given, before the single-server variables. It is tuber-tui's
+alone: tuber-cli and the Ruby gem each talk to one server, and `TUBER_URL`
+keeps meaning one address to all of them. A `TUBER_URLS` that is set but empty
+is passed over, as a blank `TUBER_URL` is.
+
+The top bar's title becomes a numbered list of the servers, in the order given,
+with the one on screen in bold:
+
+```
+ tuber-tui v0.23.0  1 hetz01:11300 │ 2 hetz02:11300 │ 3 staging:11300
+```
+
+Every server is polled all the time, not only the one on screen, so switching
+shows its rates at once. A server off screen is dimmed while it is healthy, and
+coloured when it is not: red when it has no connection or its WAL has failed,
+yellow when it is draining or its memory or disk is past the top bar's warning
+level. Each server keeps its own cursor; the sort and the empty-tube toggle are
+shared. A prompt stays with the server it was opened on, so the switching keys
+do nothing while one is open, and a command's result that arrives after you
+have switched away is prefixed with the server it came from. Short of room, the
+list drops the port when every server shares it, then the version.
 
 ### Layout
 

@@ -1,6 +1,6 @@
 use crate::app::{
     flush_plan, format_secs, kick_plan, kick_target, parse_count, parse_duration, parse_scope,
-    plural, App, Mode, PromptKind, Selection, ServerRates,
+    plural, App, Mode, PromptKind, Selection, Server, ServerRates,
 };
 use crate::theme::Background;
 use tuber_lib::model::{ServerStats, TubeStats};
@@ -249,8 +249,8 @@ pub fn render(frame: &mut Frame, app: &App) {
     // rather than after — the lines are the measurement. Which set of lines
     // depends only on where the cursor is; there is no mode to be in, which is
     // why this is one match on the selection rather than a probe per case.
-    let detail = match &app.selected {
-        Some(Selection::Server) => match app.current.as_ref() {
+    let detail = match &app.server().selected {
+        Some(Selection::Server) => match app.server().current.as_ref() {
             Some(snap) => server_detail_lines(&snap.server, rates),
             None => Vec::new(),
         },
@@ -303,13 +303,20 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
                 } else {
                     Style::default().fg(Color::Green)
                 };
-                Line::from(vec![Span::styled(format!(" {}", status.msg), style)])
+                // A result from a server you have since switched away from
+                // says whose it is; on its own server that goes without saying.
+                let whose = match app.servers.get(status.server) {
+                    Some(server) if status.server != app.active => format!("{}: ", server.addr),
+                    _ => String::new(),
+                };
+                Line::from(vec![Span::styled(format!(" {whose}{}", status.msg), style)])
             }
             None => key_hints(
                 app.sort.label(),
                 hidden,
                 app.hide_empty,
                 app.selected_tube().is_some(),
+                app.servers.len() > 1,
                 area.width,
             ),
         },
@@ -333,7 +340,8 @@ struct Hint {
 /// The key hints, in the widest form that fits `width`.
 ///
 /// Only the keys that do something where the cursor is: off a tube, `p`, `u`,
-/// `K` and `f` can only answer that there is no tube, so they are left out.
+/// `K` and `f` can only answer that there is no tube, so they are left out; and
+/// `←→` only when `servers` says there is more than one to switch between.
 ///
 /// The sort and the hidden count ride on the keys that change them. They were
 /// the chart's title, whose row this one replaces, so the footer costs the
@@ -348,6 +356,7 @@ fn key_hints(
     hidden: usize,
     hide_empty: bool,
     tube_actions: bool,
+    servers: bool,
     width: u16,
 ) -> Line<'static> {
     let dim = |text: &str| Span::styled(text.to_string(), Style::default().fg(Color::DarkGray));
@@ -364,6 +373,11 @@ fn key_hints(
         terse: Vec::new(),
         optional: false,
     }];
+    // Only with somewhere to switch to. The number keys go unmentioned: the
+    // server list numbers its servers, which says it for them.
+    if servers {
+        hints.push(hint("\u{2190}\u{2192}", " server", false));
+    }
     if tube_actions {
         hints.push(hint("p", " pause", false));
         hints.push(hint("u", " unpause", true));
@@ -488,15 +502,127 @@ fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'stat
 }
 
 fn render_top_bar(frame: &mut Frame, app: &App, area: Rect, lines: Vec<Line<'static>>) {
-    // The address is the client's own answer to "which server is this". The
-    // server's reported hostname is on its detail row, but inside a container
-    // that is the container ID, so it identifies the box rather than the server.
-    let title = match app.addr.is_empty() {
-        true => format!(" tuber-tui v{} ", env!("CARGO_PKG_VERSION")),
-        false => format!(" tuber-tui v{} \u{2014} {} ", env!("CARGO_PKG_VERSION"), app.addr),
-    };
-    let block = Block::default().borders(Borders::BOTTOM).title(title);
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .title(top_bar_title(app, area.width));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The top bar's title: the version and the server on screen, or, watching
+/// more than one, the numbered list of them.
+///
+/// The address is the client's own answer to "which server is this". The
+/// server's reported hostname is on its detail row, but inside a container
+/// that is the container ID, so it identifies the box rather than the server.
+fn top_bar_title(app: &App, width: u16) -> Line<'static> {
+    let version = format!(" tuber-tui v{}", env!("CARGO_PKG_VERSION"));
+    if let [only] = app.servers.as_slice() {
+        return Line::from(match only.addr.is_empty() {
+            true => format!("{version} "),
+            false => format!("{version} \u{2014} {} ", only.addr),
+        });
+    }
+
+    // Narrower forms, in order: the port goes first, when every server shares
+    // it and so it tells them apart from nothing; then the version.
+    let one_port = app
+        .servers
+        .windows(2)
+        .all(|w| port(&w[0].addr) == port(&w[1].addr));
+    let forms: &[(bool, bool)] = match one_port {
+        // (version, port)
+        true => &[(true, true), (true, false), (false, false)],
+        false => &[(true, true), (false, true)],
+    };
+    let dim = Style::default().fg(Color::DarkGray);
+    let render = |&(with_version, with_port): &(bool, bool)| -> Vec<Span<'static>> {
+        let mut spans = vec![Span::raw(match with_version {
+            true => format!("{version}  "),
+            false => " ".to_string(),
+        })];
+        for (i, server) in app.servers.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" \u{2502} ", dim));
+            }
+            let label = match with_port {
+                true => server.addr.clone(),
+                false => host(&server.addr).to_string(),
+            };
+            // Bold says which is on screen; colour says which needs looking
+            // at, wherever it is. A healthy server off screen recedes.
+            let mut style = match server_alert(server) {
+                Some(colour) => Style::default().fg(colour),
+                None if i == app.active => Style::default(),
+                None => dim,
+            };
+            if i == app.active {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(format!("{} ", i + 1), dim));
+            spans.push(Span::styled(label, style));
+        }
+        spans.push(Span::raw(" "));
+        spans
+    };
+    let width_of = |spans: &[Span]| spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
+    // The narrowest form is the fallback, and ratatui clips it.
+    let spans = forms
+        .iter()
+        .map(render)
+        .find(|spans| width_of(spans) <= width as usize)
+        .unwrap_or_else(|| render(&forms[forms.len() - 1]));
+    Line::from(spans)
+}
+
+/// An address's host, without its port.
+fn host(addr: &str) -> &str {
+    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+}
+
+/// An address's port, if it names one.
+fn port(addr: &str) -> Option<&str> {
+    addr.rsplit_once(':').map(|(_, port)| port)
+}
+
+/// The colour a server takes in the server list when something about it wants
+/// looking at, or `None`. Red is an outage already: no connection, or a WAL
+/// that has stopped taking puts. Yellow is one on its way: draining, or memory
+/// or disk past the top bar's warning level. Worked out the same way as the top
+/// bar, so a server's name and its own bar cannot disagree about it.
+fn server_alert(server: &Server) -> Option<Color> {
+    if server.error.is_some() {
+        return Some(Color::Red);
+    }
+    let s = &server.current.as_ref()?.server;
+    if s.binlog_failed {
+        return Some(Color::Red);
+    }
+    let usage = [memory_use(s), disk_use(s)]
+        .into_iter()
+        .flatten()
+        .map(|(used, limit)| usage_colour(percent(used, limit)));
+    let mut alert = s.draining.then_some(Color::Yellow);
+    for colour in usage {
+        match colour {
+            Color::Red => return Some(Color::Red),
+            Color::Yellow => alert = Some(Color::Yellow),
+            _ => {}
+        }
+    }
+    alert
+}
+
+/// Memory in use and the server's limit on it, when it has one. Schedule
+/// entries count, as tuber charges both to `--max-jobs-size`.
+fn memory_use(s: &ServerStats) -> Option<(u64, u64)> {
+    (s.max_jobs_size > 0).then(|| (s.memory_in_use(), s.max_jobs_size))
+}
+
+/// Disk in use — the WAL and the TOAST store — and the server's limit on it,
+/// when it has one.
+fn disk_use(s: &ServerStats) -> Option<(u64, u64)> {
+    (s.max_storage_bytes > 0)
+        .then(|| (s.binlog_total_bytes + s.toast_total_bytes, s.max_storage_bytes))
 }
 
 /// The top bar's content.
@@ -508,7 +634,7 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect, lines: Vec<Line<'sta
 /// It was three lines, the widest of them 126 columns, clipping mid-number on a
 /// 94-column terminal.
 fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
-    if let Some(err) = &app.error {
+    if let Some(err) = &app.server().error {
         return vec![
             Line::from(Span::styled(
                 format!(" Error: {err}"),
@@ -518,7 +644,7 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
         ];
     }
 
-    let Some(snap) = &app.current else {
+    let Some(snap) = &app.server().current else {
         return vec![Line::from(" Connecting...")];
     };
     let s = &snap.server;
@@ -564,16 +690,11 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
         )]);
     }
     let in_use = s.memory_in_use();
-    if s.max_jobs_size > 0 {
-        let pct = percent(in_use, s.max_jobs_size);
+    if let Some((used, limit)) = memory_use(s) {
+        let pct = percent(used, limit);
         headroom.push(labelled(
             "Mem",
-            format!(
-                "{:.1}% ({} / {})",
-                pct,
-                format_bytes(in_use),
-                format_bytes(s.max_jobs_size)
-            ),
+            format!("{:.1}% ({} / {})", pct, format_bytes(used), format_bytes(limit)),
             usage_colour(pct),
         ));
     } else if in_use > 0 {
@@ -585,17 +706,11 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
         let pct = percent(s.toast_live_bytes, s.toast_total_bytes);
         headroom.push(labelled("TOAST", format!("{pct:.0}% live"), Color::Reset));
     }
-    if s.max_storage_bytes > 0 {
-        let used = s.binlog_total_bytes + s.toast_total_bytes;
-        let pct = percent(used, s.max_storage_bytes);
+    if let Some((used, limit)) = disk_use(s) {
+        let pct = percent(used, limit);
         headroom.push(labelled(
             "Disk",
-            format!(
-                "{:.1}% ({} / {})",
-                pct,
-                format_bytes(used),
-                format_bytes(s.max_storage_bytes)
-            ),
+            format!("{:.1}% ({} / {})", pct, format_bytes(used), format_bytes(limit)),
             usage_colour(pct),
         ));
     }
@@ -625,7 +740,7 @@ fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeSta
     // row, beside the keys that change them.
     let block = Block::default().borders(Borders::BOTTOM);
 
-    if app.current.is_none() {
+    if app.server().current.is_none() {
         frame.render_widget(block, area);
         return;
     }
@@ -841,7 +956,7 @@ fn render_totals_footer(
     columns: &[usize],
     name_width: usize,
 ) {
-    let Some(server) = app.current.as_ref().map(|s| &s.server) else {
+    let Some(server) = app.server().current.as_ref().map(|s| &s.server) else {
         return;
     };
     let totals = server_counts(server);
@@ -1162,7 +1277,7 @@ fn render_bottom_panel(
 ) {
     let block = Block::default().borders(Borders::TOP).title(" Stats ");
 
-    let Some(snap) = &app.current else {
+    let Some(snap) = &app.server().current else {
         frame.render_widget(block, area);
         return;
     };
@@ -1211,7 +1326,7 @@ fn render_bottom_panel(
     // lines are already in reading order, so a truncated pane keeps its most
     // useful half rather than an arbitrary one.
     if detail_rows > 0 {
-        if let Some(name) = app.selected.as_ref().map(Selection::label) {
+        if let Some(name) = app.server().selected.as_ref().map(Selection::label) {
             let rule = area.width as usize;
             let heading = format!(" {name} ");
             // A dropped line is worth saying so — an absent `oldest` row reads
@@ -1910,9 +2025,13 @@ mod tests {
     }
 
     /// The key row as plain text.
+    /// The key row as plain text, watching one server.
     fn hints_text(sort: &str, hidden: usize, hide_empty: bool, tube: bool, width: u16) -> String {
-        key_hints(sort, hidden, hide_empty, tube, width)
-            .spans
+        line_text(&key_hints(sort, hidden, hide_empty, tube, false, width))
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
             .iter()
             .map(|s| s.content.as_ref())
             .collect()
@@ -1922,16 +2041,18 @@ mod tests {
     fn the_key_row_never_overflows_the_frame() {
         // The barest form is the keys alone; below that there is nothing left
         // to drop.
-        let barest = hints_text("name", 0, true, true, 0).chars().count();
+        let barest = line_text(&key_hints("name", 0, true, true, true, 0)).chars().count();
         for width in 1..=120u16 {
             for sort in ["name", "size"] {
                 for hidden in [0, 11, 1234] {
                     for tube in [true, false] {
-                        let row = hints_text(sort, hidden, true, tube, width);
-                        assert!(
-                            row.chars().count() <= width as usize || (width as usize) < barest,
-                            "width {width} hidden {hidden} tube {tube} -> {row:?}"
-                        );
+                        for servers in [true, false] {
+                            let row = line_text(&key_hints(sort, hidden, true, tube, servers, width));
+                            assert!(
+                                row.chars().count() <= width as usize || (width as usize) < barest,
+                                "width {width} hidden {hidden} tube {tube} servers {servers} -> {row:?}"
+                            );
+                        }
                     }
                 }
             }
@@ -1980,7 +2101,7 @@ mod tests {
     /// reads on a light theme and a dark one alike.
     #[test]
     fn keys_are_bold_and_labels_dim() {
-        let line = key_hints("name", 2, true, true, 120);
+        let line = key_hints("name", 2, true, true, false, 120);
         let key = line.spans.iter().find(|s| s.content == "K").expect("no K");
         assert!(key.style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(key.style.fg, None, "the key keeps the theme's own colour");
@@ -2123,8 +2244,8 @@ mod tests {
     }
 
     fn sample_app(tubes: Vec<TubeStats>) -> App {
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             server: ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 2103009\n\
                  current-jobs-urgent: 342\ncurrent-jobs-reserved: 381\n\
@@ -2258,7 +2379,7 @@ mod tests {
         assert!(rows[0].contains("covers  "), "banded the wrong row: {:?}", rows[0]);
 
         // The server row is selectable like a tube, so it gets the band too.
-        app.selected = Some(Selection::Server);
+        app.server_mut().selected = Some(Selection::Server);
         let rows = banded_rows(&app, 130, 13);
         assert_eq!(rows.len(), 1, "expected one banded row, got {rows:?}");
         assert!(rows[0].contains("server"), "banded the wrong row: {:?}", rows[0]);
@@ -2326,7 +2447,7 @@ mod tests {
 
     fn app_with_selection(tubes: Vec<TubeStats>, selected: &str) -> App {
         let mut app = sample_app(tubes);
-        app.selected = Some(Selection::Tube(selected.to_string()));
+        app.server_mut().selected = Some(Selection::Tube(selected.to_string()));
         app
     }
 
@@ -2452,8 +2573,8 @@ mod tests {
     #[test]
     fn the_server_pane_fits_eighty_columns() {
         let mut app = busy_server_app();
-        app.selected = Some(Selection::Server);
-        let server = &mut app.current.as_mut().unwrap().server;
+        app.server_mut().selected = Some(Selection::Server);
+        let server = &mut app.server_mut().current.as_mut().unwrap().server;
         server.current_schedules = 10_000;
         server.current_schedules_size = 5_000_000;
         server.tcp_keepalive = 32_767;
@@ -2508,8 +2629,8 @@ mod tests {
              job-timeouts: 14\ntotal-jobs: 2200000\n\
              processing-time-fast-threshold: 0.1\n",
         );
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
         app
     }
 
@@ -2522,9 +2643,9 @@ mod tests {
             "version: tuber 0.16.0\ncurrent-jobs-size: 600\nmax-jobs-size: 1000\n\
              current-schedules: 9\ncurrent-schedules-size: 300\ntcp-keepalive: 60\n",
         );
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
-        app.selected = Some(Selection::Server);
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
+        app.server_mut().selected = Some(Selection::Server);
         let lines = draw_frame(&app, 100, 34);
         let frame = lines.join("\n");
 
@@ -2541,7 +2662,7 @@ mod tests {
     /// so every label either pane can produce must leave at least one space.
     #[test]
     fn every_detail_label_leaves_a_gap() {
-        let mut server = busy_server_app().current.unwrap().server;
+        let mut server = busy_server_app().servers.remove(0).current.unwrap().server;
         server.current_schedules = 9;
         server.tcp_keepalive = 60;
         let mut tube = rich_tube();
@@ -2567,8 +2688,8 @@ mod tests {
     #[test]
     fn a_failed_wal_is_flagged_not_hidden() {
         let mut app = busy_server_app();
-        app.selected = Some(Selection::Server);
-        let server = &mut app.current.as_mut().unwrap().server;
+        app.server_mut().selected = Some(Selection::Server);
+        let server = &mut app.server_mut().current.as_mut().unwrap().server;
         server.binlog_enabled = false;
         server.binlog_failed = true;
         server.binlog_total_bytes = 0;
@@ -2583,7 +2704,7 @@ mod tests {
         assert!(wal.contains("puts refused"), "wal reads {wal:?}");
 
         // An in-memory server is not a failed one.
-        let server = &mut app.current.as_mut().unwrap().server;
+        let server = &mut app.server_mut().current.as_mut().unwrap().server;
         server.binlog_failed = false;
         let lines = draw_frame(&app, 80, 34);
         assert!(!lines.join("\n").contains("WAL FAILED"));
@@ -2599,7 +2720,7 @@ mod tests {
             line.spans.iter().any(|s| matches!(s.style.fg, Some(Color::Red | Color::Yellow)))
         };
         let text = |line: &DetailLine| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
-        let mut server = busy_server_app().current.unwrap().server;
+        let mut server = busy_server_app().servers.remove(0).current.unwrap().server;
         server.toast_bodies_dropped_corrupted = 0;
         server.recovered_missing_bodies = 0;
         server.reclaimed_orphan_bodies = 25_296;
@@ -2624,7 +2745,7 @@ mod tests {
     #[test]
     fn a_server_without_schedules_has_no_schedules_line() {
         let mut app = busy_server_app();
-        app.selected = Some(Selection::Server);
+        app.server_mut().selected = Some(Selection::Server);
         let lines = draw_frame(&app, 100, 34);
         assert!(detail_line(&lines, "schedule").is_none());
         assert!(detail_line(&lines, "memory").unwrap().contains("in jobs"));
@@ -2643,14 +2764,14 @@ mod tests {
             ))
         };
         let t0 = Instant::now();
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot { server: server(10, 0), tubes: sample_tubes(), fetched_at: t0 });
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot { server: server(10, 0), tubes: sample_tubes(), fetched_at: t0 });
+        app.update(0, Snapshot {
             server: server(14, 6),
             tubes: sample_tubes(),
             fetched_at: t0 + std::time::Duration::from_secs(2),
         });
-        app.selected = Some(Selection::Server);
+        app.server_mut().selected = Some(Selection::Server);
         let lines = draw_frame(&app, 80, 34);
         let frame = lines.join("\n");
 
@@ -2668,13 +2789,13 @@ mod tests {
     #[test]
     fn the_server_pane_counts_batch_commands_once_there_are_any() {
         let pane = |yaml: &str| {
-            let mut app = App::new("test:11300".to_string());
-            app.update(Snapshot {
+            let mut app = App::new(vec!["test:11300".to_string()]);
+            app.update(0, Snapshot {
                 server: ServerStats::from_yaml(yaml),
                 tubes: sample_tubes(),
                 fetched_at: Instant::now(),
             });
-            app.selected = Some(Selection::Server);
+            app.server_mut().selected = Some(Selection::Server);
             draw_frame(&app, 80, 34)
         };
 
@@ -2756,7 +2877,7 @@ mod tests {
     fn the_cursor_reaches_the_server_row() {
         let mut app = busy_server_app();
         let tubes = app.visible_tubes().len();
-        app.selected = Some(Selection::Tube("book".to_string()));
+        app.server_mut().selected = Some(Selection::Tube("book".to_string()));
         for _ in 0..tubes {
             app.move_selection(1);
         }
@@ -2837,12 +2958,140 @@ mod tests {
         );
     }
 
+    /// An app watching `addrs`, each reporting the sample tubes, the first on
+    /// screen.
+    fn servers_app(addrs: &[&str]) -> App {
+        let mut app = App::new(addrs.iter().map(|a| a.to_string()).collect());
+        for server in 0..addrs.len() {
+            app.update(
+                server,
+                Snapshot {
+                    server: ServerStats::from_yaml("version: tuber 0.18.0\n"),
+                    tubes: sample_tubes(),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+        app
+    }
+
+    /// The span holding `text` in a line, which must have one.
+    fn span_of<'a>(line: &'a Line, text: &str) -> &'a Span<'a> {
+        line.spans
+            .iter()
+            .find(|s| s.content == text)
+            .unwrap_or_else(|| panic!("no {text:?} in {:?}", line_text(line)))
+    }
+
+    /// Watching several, the title numbers them in the order given, which is
+    /// what the number keys go by.
+    #[test]
+    fn the_title_numbers_every_server() {
+        let app = servers_app(&["hetz01:11300", "hetz02:11300", "staging:11301"]);
+        let title = line_text(&top_bar_title(&app, 120));
+        assert!(
+            title.contains("1 hetz01:11300 \u{2502} 2 hetz02:11300 \u{2502} 3 staging:11301"),
+            "{title:?}"
+        );
+        assert!(title.starts_with(" tuber-tui v"), "{title:?}");
+    }
+
+    /// Bold is the one on screen; a healthy server off screen is dimmed, and
+    /// one in trouble takes the colour the trouble has in its own top bar.
+    #[test]
+    fn the_server_list_marks_the_active_and_flags_the_rest() {
+        let mut app = servers_app(&["a:1", "b:1", "c:1", "d:1", "e:1"]);
+        app.switch_server(1);
+        app.set_error(2, "Connect failed".to_string());
+        app.servers[3].current.as_mut().unwrap().server.draining = true;
+        let s = &mut app.servers[4].current.as_mut().unwrap().server;
+        s.max_jobs_size = 100;
+        s.current_jobs_size = 95;
+
+        let title = top_bar_title(&app, 120);
+        let quiet = span_of(&title, "a:1").style;
+        assert_eq!(quiet.fg, Some(Color::DarkGray), "a healthy server off screen recedes");
+        assert!(!quiet.add_modifier.contains(Modifier::BOLD));
+        let active = span_of(&title, "b:1").style;
+        assert!(active.add_modifier.contains(Modifier::BOLD), "the server on screen is bold");
+        assert_eq!(active.fg, None, "a healthy server on screen keeps the theme's colour");
+        assert_eq!(span_of(&title, "c:1").style.fg, Some(Color::Red), "disconnected");
+        assert_eq!(span_of(&title, "d:1").style.fg, Some(Color::Yellow), "draining");
+        assert_eq!(span_of(&title, "e:1").style.fg, Some(Color::Red), "memory at 95%");
+    }
+
+    #[test]
+    fn a_failed_wal_or_a_full_disk_turns_a_server_red() {
+        let mut app = servers_app(&["a:1", "b:1"]);
+        let s = &mut app.servers[1].current.as_mut().unwrap().server;
+        s.binlog_failed = true;
+        assert_eq!(server_alert(&app.servers[1]), Some(Color::Red));
+        let s = &mut app.servers[1].current.as_mut().unwrap().server;
+        s.binlog_failed = false;
+        s.max_storage_bytes = 100;
+        s.binlog_total_bytes = 60;
+        s.toast_total_bytes = 15;
+        assert_eq!(server_alert(&app.servers[1]), Some(Color::Yellow), "disk at 75%");
+        app.servers[1].current.as_mut().unwrap().server.binlog_total_bytes = 80;
+        assert_eq!(server_alert(&app.servers[1]), Some(Color::Red), "disk at 95%");
+        assert_eq!(server_alert(&app.servers[0]), None);
+    }
+
+    /// Short of room, the ports go when every server shares one — they tell
+    /// nothing apart — and then the version. Differing ports are kept.
+    #[test]
+    fn a_narrow_title_drops_a_shared_port_then_the_version() {
+        let app = servers_app(&["hetz01:11300", "hetz02:11300", "staging:11300"]);
+        let wide = line_text(&top_bar_title(&app, 120));
+        assert!(wide.contains("hetz01:11300"), "{wide:?}");
+        let mid = line_text(&top_bar_title(&app, 55));
+        assert!(mid.contains("tuber-tui") && mid.contains("1 hetz01 \u{2502}"), "{mid:?}");
+        let narrow = line_text(&top_bar_title(&app, 35));
+        assert!(!narrow.contains("tuber-tui") && narrow.contains("1 hetz01"), "{narrow:?}");
+        for width in [120u16, 55, 35] {
+            assert!(line_text(&top_bar_title(&app, width)).chars().count() <= width as usize);
+        }
+
+        let mixed = servers_app(&["hetz01:11300", "hetz01:11301"]);
+        let narrow = line_text(&top_bar_title(&mixed, 40));
+        assert!(narrow.contains("1 hetz01:11300 \u{2502} 2 hetz01:11301"), "{narrow:?}");
+    }
+
+    /// `←→` is offered only with somewhere to go, and at 80 columns it costs
+    /// `u`, not a key with no badge to stand in for it.
+    #[test]
+    fn the_key_row_offers_switching_only_with_servers_to_switch_to() {
+        let one = line_text(&key_hints("name", 11, true, true, false, 120));
+        assert!(!one.contains("server"), "{one:?}");
+        let several = line_text(&key_hints("name", 11, true, true, true, 80));
+        for hint in ["\u{2190}\u{2192} server", "K kick", "f flush", "e show 11 empty", "q quit"] {
+            assert!(several.contains(hint), "{hint:?} missing from {several:?}");
+        }
+    }
+
+    /// A result that lands after you have switched away says whose it is.
+    #[test]
+    fn a_result_from_a_server_off_screen_names_it() {
+        let mut app = servers_app(&["hetz01:11300", "hetz02:11300"]);
+        app.set_status_for(0, "covers: kicked 28 jobs".to_string(), false);
+        assert_eq!(
+            draw_frame(&app, 100, 30).last().unwrap().trim(),
+            "covers: kicked 28 jobs",
+            "on its own server the name goes without saying"
+        );
+        app.switch_server(1);
+        assert_eq!(
+            draw_frame(&app, 100, 30).last().unwrap().trim(),
+            "hetz01:11300: covers: kicked 28 jobs"
+        );
+    }
+
     /// A server with no storage limits to report — beanstalkd — has nothing for
     /// the second line, and gets a shorter bar rather than a row of blanks.
     #[test]
     fn the_bar_shrinks_when_there_is_no_headroom_to_report() {
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             server: ServerStats::from_yaml("version: 1.13\ncurrent-connections: 1\n"),
             tubes: vec![TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 2\n")],
             fetched_at: Instant::now(),
@@ -2906,8 +3155,8 @@ mod tests {
             .into_iter()
             .filter(|t| t.name == "book" || t.name == "series")
             .collect();
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             // Nothing anywhere — tube or server — is urgent or reserved.
             server: ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 10004\n\
@@ -2927,8 +3176,8 @@ mod tests {
     /// a line in the detail pane.
     #[test]
     fn held_jobs_have_a_column_beside_delayed() {
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             server: ServerStats::from_yaml(
                 "version: tuber 0.17.0\ncurrent-jobs-delayed: 3\ncurrent-jobs-held: 4321\n",
             ),
@@ -2971,8 +3220,8 @@ mod tests {
         let drained = TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 5\n");
 
         let header_for = |tube: TubeStats| {
-            let mut app = App::new("test:11300".to_string());
-            app.update(Snapshot {
+            let mut app = App::new(vec!["test:11300".to_string()]);
+            app.update(0, Snapshot {
                 server: ServerStats::from_yaml("version: tuber 0.13.0\ncurrent-jobs-ready: 5\n"),
                 tubes: vec![tube],
                 fetched_at: Instant::now(),
@@ -2992,8 +3241,8 @@ mod tests {
     /// holding them is visible.
     #[test]
     fn the_totals_row_reports_the_server_not_the_screen() {
-        let mut app = App::new("test:11300".to_string());
-        app.update(Snapshot {
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot {
             server: ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 5\ncurrent-jobs-buried: 2196\n",
             ),
