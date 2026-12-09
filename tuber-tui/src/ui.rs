@@ -7,7 +7,7 @@ use tuber_lib::model::{ServerStats, TubeStats};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 /// Rows the server totals footer occupies: the rule, and the totals row itself.
@@ -18,6 +18,8 @@ const ROWS_BEFORE_FOOTER: usize = 2;
 /// Chart rows consumed by its own chrome: bottom border, column header line,
 /// and the footer.
 const CHART_OVERHEAD: usize = 2 + FOOTER_ROWS;
+/// The frame's last row: key hints, or the open prompt, or a command's result.
+const KEY_ROW: u16 = 1;
 /// Tube rows the chart keeps even when the timing table wants more space.
 const CHART_MIN_ROWS: usize = 4;
 /// Stats panel rows that are always present: top border and the two
@@ -260,7 +262,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     };
 
     let (bottom_height, detail_rows) = split_bottom(
-        area.height.saturating_sub(top_height) as usize,
+        area.height.saturating_sub(top_height + KEY_ROW) as usize,
         visible.len(),
         detail.len(),
     );
@@ -269,42 +271,147 @@ pub fn render(frame: &mut Frame, app: &App) {
         Constraint::Length(top_height),              // top bar
         Constraint::Min(CHART_MIN_ROWS as u16),      // tube chart
         Constraint::Length(bottom_height as u16),    // bottom panel
+        Constraint::Length(KEY_ROW),                 // keys, prompts, results
     ])
     .split(area);
+
+    // Derived from the list rather than recounted, so the number can never
+    // disagree with what was actually filtered out.
+    let hidden = app.tube_count().saturating_sub(visible.len());
 
     render_top_bar(frame, app, chunks[0], top_lines);
     render_tube_chart(frame, app, chunks[1], &visible);
     render_bottom_panel(frame, app, chunks[2], rates, detail, detail_rows);
-    render_prompt_overlay(frame, app, area);
+    render_key_row(frame, app, chunks[3], hidden);
 }
 
-/// The prompts and command results share the last row of the frame, drawn over
-/// whatever is beneath so opening a prompt does not reflow the layout.
-fn render_prompt_overlay(frame: &mut Frame, app: &App, area: Rect) {
+/// The last row of the frame: the key hints, or the prompt while one is open,
+/// or a command's result while it is fresh. One row with one job — what you
+/// can do, or what you are doing. The prompt and the result used to be drawn
+/// over the last line of the Stats pane, hiding it for as long as they showed.
+///
+/// A prompt or a result displaces the hints rather than sharing the row with
+/// them: in a prompt the only keys are Enter and Esc, which it names itself,
+/// and a result is gone again in a few seconds.
+fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
     let line = match &app.mode {
-        Mode::Prompt { kind, tube, buf } => Some(prompt_line(app, *kind, tube, buf)),
-        Mode::Normal => app.live_status().map(|status| {
-            let style = if status.error {
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::Green)
-            };
-            Line::from(vec![Span::styled(format!(" {}", status.msg), style)])
-        }),
+        Mode::Prompt { kind, tube, buf } => prompt_line(app, *kind, tube, buf),
+        Mode::Normal => match app.live_status() {
+            Some(status) => {
+                let style = if status.error {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Green)
+                };
+                Line::from(vec![Span::styled(format!(" {}", status.msg), style)])
+            }
+            None => key_hints(
+                app.sort.label(),
+                hidden,
+                app.hide_empty,
+                app.selected_tube().is_some(),
+                area.width,
+            ),
+        },
+    };
+    frame.render_widget(Paragraph::new(vec![line]), area);
+}
+
+/// One key hint: the key, what it does, and what is left of that when the row
+/// is short of room.
+struct Hint {
+    key: &'static str,
+    /// Dimmed, except for any state it reports, which is in the normal colour —
+    /// the same dim-label, plain-value idiom as [`labelled`].
+    label: Vec<Span<'static>>,
+    /// The state alone, for a squeezed row. Empty for a key with no state.
+    terse: Vec<Span<'static>>,
+    /// The first to go when the row is too wide.
+    optional: bool,
+}
+
+/// The key hints, in the widest form that fits `width`.
+///
+/// Only the keys that do something where the cursor is: off a tube, `p`, `u`,
+/// `K` and `f` can only answer that there is no tube, so they are left out.
+///
+/// The sort and the hidden count ride on the keys that change them. They were
+/// the chart's title, whose row this one replaces, so the footer costs the
+/// layout nothing.
+///
+/// Letting ratatui chop the row mid-word would lose a whole key rather than the
+/// least important one, so hints are dropped deliberately instead: `u` first,
+/// since a paused tube already wears a badge; then the labels, keeping the
+/// state; then the state.
+fn key_hints(
+    sort: &str,
+    hidden: usize,
+    hide_empty: bool,
+    tube_actions: bool,
+    width: u16,
+) -> Line<'static> {
+    let dim = |text: &str| Span::styled(text.to_string(), Style::default().fg(Color::DarkGray));
+    let hint = |key, label: &str, optional| Hint {
+        key,
+        label: vec![dim(label)],
+        terse: Vec::new(),
+        optional,
     };
 
-    let Some(line) = line else { return };
-    if area.height == 0 {
-        return;
+    let mut hints = vec![Hint {
+        key: "\u{2191}\u{2193}",
+        label: Vec::new(),
+        terse: Vec::new(),
+        optional: false,
+    }];
+    if tube_actions {
+        hints.push(hint("p", " pause", false));
+        hints.push(hint("u", " unpause", true));
+        hints.push(hint("K", " kick", false));
+        hints.push(hint("f", " flush", false));
     }
-    let row = Rect {
-        x: area.x,
-        y: area.y + area.height - 1,
-        width: area.width,
-        height: 1,
+    hints.push(Hint {
+        key: "s",
+        label: vec![dim(" sort: "), Span::raw(sort.to_string())],
+        terse: vec![Span::raw(format!(" {sort}"))],
+        optional: false,
+    });
+    // Says what the key will do next, not what state we are in.
+    hints.push(match (hide_empty, hidden) {
+        (false, _) => hint("e", " hide empty", false),
+        (true, 0) => hint("e", " show empty", false),
+        (true, n) => Hint {
+            key: "e",
+            label: vec![dim(" show "), Span::raw(n.to_string()), dim(" empty")],
+            terse: vec![Span::raw(format!(" {n} hidden"))],
+            optional: false,
+        },
+    });
+    hints.push(hint("q", " quit", false));
+
+    // (labels, terse state, optional hints), widest first.
+    let forms = [(true, false, true), (true, false, false), (false, true, false), (false, false, false)];
+    let render = |&(labels, terse, optional): &(bool, bool, bool)| -> Vec<Span<'static>> {
+        let mut spans = Vec::new();
+        for h in hints.iter().filter(|h| optional || !h.optional) {
+            spans.push(Span::raw(if spans.is_empty() { " " } else { "  " }));
+            spans.push(Span::styled(h.key, Style::default().add_modifier(Modifier::BOLD)));
+            if labels {
+                spans.extend(h.label.iter().cloned());
+            } else if terse {
+                spans.extend(h.terse.iter().cloned());
+            }
+        }
+        spans
     };
-    frame.render_widget(Clear, row);
-    frame.render_widget(Paragraph::new(vec![line]), row);
+    let width_of = |spans: &[Span]| spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
+    // The barest form is the fallback, so there is always an answer.
+    let spans = forms
+        .iter()
+        .map(render)
+        .find(|spans| width_of(spans) <= width as usize)
+        .unwrap_or_else(|| render(&forms[forms.len() - 1]));
+    Line::from(spans)
 }
 
 /// One prompt row: a coloured badge, what is being asked, the buffer with a
@@ -510,54 +617,13 @@ fn labelled(label: &str, value: String, colour: Color) -> Vec<Span<'static>> {
     ]
 }
 
-/// The chart title, and with it the key hints — the widest form that fits the
-/// frame. The full list no longer fits 80 columns alongside a hidden count, and
-/// letting ratatui chop it mid-word loses a whole key rather than the least
-/// important one, so drop hints deliberately instead: `u` and the toggle's
-/// wording go first, since a paused tube already wears a badge and `e` is
-/// discoverable from the "N hidden" count next to it.
-fn chart_title(scope: &str, toggle: &str, width: u16) -> String {
-    let arrows = "\u{2191}\u{2193}";
-    let candidates = [
-        format!(
-            " Tubes ({scope}) {arrows} p:pause u:unpause K:kick f:flush s:sort {toggle} q:quit "
-        ),
-        format!(" Tubes ({scope}) {arrows} p:pause K:kick f:flush s:sort e:empty q:quit "),
-        format!(" Tubes ({scope}) {arrows} p K f s e q "),
-        format!(" Tubes ({scope}) "),
-    ];
-    // The shortest form is the fallback, so there is always an answer.
-    let fits = candidates
-        .iter()
-        .position(|t| t.chars().count() <= width as usize)
-        .unwrap_or(candidates.len() - 1);
-    candidates.into_iter().nth(fits).expect("position is in range")
-}
-
 fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeStats]) {
-    // Key hints live in the title, which leaves the header line free to carry
-    // the column labels. Those are drawn in their state colours, so they are
-    // the legend as well — the swatch legend this replaced spent a whole row on
-    // 52 columns saying only what the headers now say in passing.
-    //
-    // Derived from the list rather than recounted, so the number can never
-    // disagree with what was actually filtered out.
-    let hidden = app.tube_count().saturating_sub(tubes.len());
-    let sort = app.sort.label();
-    // The label says what the key will do next, not what state we are in.
-    let toggle = if app.hide_empty {
-        "e:show empty"
-    } else {
-        "e:hide empty"
-    };
-    let scope = if hidden > 0 {
-        format!("{sort} \u{00b7} {hidden} hidden")
-    } else {
-        sort.to_string()
-    };
-    let block = Block::default()
-        .borders(Borders::BOTTOM)
-        .title(chart_title(&scope, toggle, area.width));
+    // No title: the column labels open the chart. They are drawn in their state
+    // colours, so they are the legend as well — the swatch legend this replaced
+    // spent a whole row on 52 columns saying only what the headers now say in
+    // passing. The sort and the hidden count the title carried are on the key
+    // row, beside the keys that change them.
+    let block = Block::default().borders(Borders::BOTTOM);
 
     if app.current.is_none() {
         frame.render_widget(block, area);
@@ -1843,31 +1909,108 @@ mod tests {
         avail.saturating_sub(bottom).saturating_sub(CHART_OVERHEAD)
     }
 
+    /// The key row as plain text.
+    fn hints_text(sort: &str, hidden: usize, hide_empty: bool, tube: bool, width: u16) -> String {
+        key_hints(sort, hidden, hide_empty, tube, width)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect()
+    }
+
     #[test]
-    fn the_title_never_overflows_the_frame() {
-        // The 80-column case is the one that matters: it is where the hints are
-        // needed most and where the full list no longer fits.
+    fn the_key_row_never_overflows_the_frame() {
+        // The barest form is the keys alone; below that there is nothing left
+        // to drop.
+        let barest = hints_text("name", 0, true, true, 0).chars().count();
         for width in 1..=120u16 {
-            for scope in ["name", "size \u{00b7} 11 hidden", "size \u{00b7} 1234 hidden"] {
-                let title = chart_title(scope, "e:show empty", width);
-                assert!(
-                    title.chars().count() <= width as usize || width < 30,
-                    "width {width} scope {scope:?} -> {title:?}"
-                );
+            for sort in ["name", "size"] {
+                for hidden in [0, 11, 1234] {
+                    for tube in [true, false] {
+                        let row = hints_text(sort, hidden, true, tube, width);
+                        assert!(
+                            row.chars().count() <= width as usize || (width as usize) < barest,
+                            "width {width} hidden {hidden} tube {tube} -> {row:?}"
+                        );
+                    }
+                }
             }
         }
     }
 
     #[test]
-    fn eighty_columns_still_offers_the_kick_hint() {
-        let title = chart_title("name \u{00b7} 11 hidden", "e:show empty", 80);
-        assert!(title.contains("K:kick"), "{title:?}");
+    fn eighty_columns_offers_every_key_and_both_states() {
+        let row = hints_text("name", 11, true, true, 80);
+        for hint in ["p pause", "u unpause", "K kick", "f flush", "s sort: name", "e show 11 empty", "q quit"] {
+            assert!(row.contains(hint), "{hint:?} missing from {row:?}");
+        }
     }
 
     #[test]
-    fn eighty_columns_still_offers_the_flush_hint() {
-        let title = chart_title("name \u{00b7} 11 hidden", "e:show empty", 80);
-        assert!(title.contains("f:flush"), "{title:?}");
+    fn a_squeezed_key_row_drops_unpause_before_kick_and_flush() {
+        let row = hints_text("size", 1234, true, true, 80);
+        assert!(!row.contains("unpause"), "{row:?}");
+        for hint in ["K kick", "f flush", "e show 1234 empty"] {
+            assert!(row.contains(hint), "{hint:?} missing from {row:?}");
+        }
+        // Short of the labels, the state survives.
+        let row = hints_text("size", 1234, true, true, 45);
+        assert!(row.contains("s size") && row.contains("e 1234 hidden"), "{row:?}");
+    }
+
+    /// Off a tube the tube actions only refuse, so the row does not offer them.
+    #[test]
+    fn the_server_row_offers_no_tube_actions() {
+        let row = hints_text("name", 0, true, false, 120);
+        for absent in ["pause", "kick", "flush"] {
+            assert!(!row.contains(absent), "{absent} offered on the server row: {row:?}");
+        }
+        assert!(row.contains("q quit"), "{row:?}");
+    }
+
+    /// `e` says what it will do next, not what state the list is in.
+    #[test]
+    fn the_empty_toggle_names_what_it_will_do() {
+        assert!(hints_text("name", 3, true, true, 120).contains("e show 3 empty"));
+        assert!(hints_text("name", 0, true, true, 120).contains("e show empty"));
+        assert!(hints_text("name", 0, false, true, 120).contains("e hide empty"));
+    }
+
+    /// The key is the bright thing on the row and its action recedes, which
+    /// reads on a light theme and a dark one alike.
+    #[test]
+    fn keys_are_bold_and_labels_dim() {
+        let line = key_hints("name", 2, true, true, 120);
+        let key = line.spans.iter().find(|s| s.content == "K").expect("no K");
+        assert!(key.style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(key.style.fg, None, "the key keeps the theme's own colour");
+        let label = line.spans.iter().find(|s| s.content == " kick").expect("no kick");
+        assert_eq!(label.style.fg, Some(Color::DarkGray));
+        let count = line.spans.iter().find(|s| s.content == "2").expect("no hidden count");
+        assert_eq!(count.style.fg, None, "the hidden count is state, not label");
+    }
+
+    /// The prompt has the last row to itself, and the Stats pane keeps all of
+    /// its lines while it is open.
+    #[test]
+    fn a_prompt_takes_the_key_row_and_hides_nothing() {
+        let mut app = app_with_selection(vec![rich_tube()], "covers");
+        let before = draw_frame(&app, 130, 24);
+        assert!(before.last().unwrap().contains("K kick"), "{:?}", before.last());
+        app.mode = Mode::Prompt {
+            kind: PromptKind::Kick,
+            tube: "covers".to_string(),
+            buf: "5".to_string(),
+        };
+        let during = draw_frame(&app, 130, 24);
+        let last = during.last().unwrap();
+        assert!(last.contains("Kick") && last.contains("Esc cancel"), "{last:?}");
+        assert!(!last.contains("q quit"), "the hints share the row: {last:?}");
+        assert_eq!(
+            before[..before.len() - 1],
+            during[..during.len() - 1],
+            "the prompt drew over something above the key row"
+        );
     }
 
     #[test]
@@ -1993,9 +2136,9 @@ mod tests {
         app
     }
 
-    /// Index of the column header within a rendered chart: line 0 carries the
-    /// block title, which ratatui draws on the top row.
-    const HEADER_LINE: usize = 1;
+    /// Index of the column header within a rendered chart: the chart has no
+    /// title, so the labels are its first row.
+    const HEADER_LINE: usize = 0;
 
     /// Render the chart at `width` and give back the cells, styles and all.
     fn draw_chart_buffer(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
@@ -2033,7 +2176,6 @@ mod tests {
             println!("{line}");
         }
 
-        // Line 0 is the block title; the column header is the first inner row.
         // Every state is in play here, reserved included — maintenance has one.
         let header = &lines[HEADER_LINE];
         for state in ["total", "ready", "urgnt", "resvd", "delay", "buried", "size"] {

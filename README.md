@@ -272,9 +272,14 @@ tuber-tui -i 0.5                 # faster polling (0.5s)
 | `e` | Show/hide empty tubes (no jobs in any state) |
 | `q` | Quit |
 
+The last row of the screen lists the keys that do something where the cursor
+is, so on the server row it leaves out the ones that act on a tube. The prompts
+open in that row, and a command's result shows there for a few seconds before
+the keys come back.
+
 Empty tubes are hidden on startup, since most tubes on a busy server are empty
-most of the time. The title reports how many are out of view — ` Tubes (name ·
-11 hidden) ` — and `e` brings them back.
+most of the time. The key row reports how many are out of view — `e show 11
+empty` — and `e` brings them back. It shows the current sort beside `s` too.
 
 Kick is `K` rather than `k`, which is already the vim-style cursor movement.
 A single `kick` moves buried jobs whenever the tube has any, and only falls
@@ -328,6 +333,7 @@ paused tube at zero is exactly the one you need to see.
 | waiting  41.7m in queue · 8ms-4.2s over 1.2M runs · 0.02/s buried      |
 | requeued 4 timeouts · 2 disconnects                                    |
 | clients  3 using · 5 watching · 0 waiting · 1.2M reserves              |
+| ↑↓  p pause  K kick  f flush  s sort: name  e show 11 empty  q quit    |
 +------------------------------------------------------------------------+
 ```
 
