@@ -327,7 +327,7 @@ The top bar's title becomes a numbered list of the servers, in the order given,
 with the one on screen in bold:
 
 ```
- tuber-tui v0.23.0  1 hetz01:11300 │ 2 hetz02:11300 │ 3 staging:11300
+ tuber-tui v0.24.0  1 hetz01:11300 │ 2 hetz02:11300 │ 3 staging:11300
 ```
 
 Every server is polled all the time, not only the one on screen, so switching
@@ -344,7 +344,7 @@ list drops the port when every server shares it, then the version.
 
 ```
 +------------------------------------------------------------------------+
-| tuber-tui v0.23.0 - hetz01:11300                                       |
+| tuber-tui v0.24.0 - hetz01:11300                                       |
 | tuber 0.13.0 - gr | up 41m | conns: 105 (producers:68 workers:35 ...)   |
 | Mem: 77.7% (875.4MB / 1.1GB) | TOAST: 75% live | Disk: 57.1% (1.1/2.0G)|
 +------------------------------------------------------------------------+
