@@ -305,8 +305,10 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
                 };
                 // A result from a server you have since switched away from
                 // says whose it is; on its own server that goes without saying.
-                let whose = match app.servers.get(status.server) {
-                    Some(server) if status.server != app.active => format!("{}: ", server.addr),
+                let whose = match status.server < app.servers.len() {
+                    true if status.server != app.active => {
+                        format!("{}: ", server_label(app, status.server))
+                    }
                     _ => String::new(),
                 };
                 Line::from(vec![Span::styled(format!(" {whose}{}", status.msg), style)])
@@ -511,24 +513,33 @@ fn render_top_bar(frame: &mut Frame, app: &App, area: Rect, lines: Vec<Line<'sta
 /// The top bar's title: the version and the server on screen, or, watching
 /// more than one, the numbered list of them.
 ///
-/// The address is the client's own answer to "which server is this". The
-/// server's reported hostname is on its detail row, but inside a container
-/// that is the container ID, so it identifies the box rather than the server.
+/// A server is called by its name (`server_name`), which says which app's
+/// queue it is, where several on one host differ only by port. Without one it
+/// is called by the address the client dialled, which the first line under
+/// the title gives otherwise. The server's reported hostname is no use here:
+/// inside a container it is the container ID.
 fn top_bar_title(app: &App, width: u16) -> Line<'static> {
     let version = format!(" tuber-tui v{}", env!("CARGO_PKG_VERSION"));
-    if let [only] = app.servers.as_slice() {
-        return Line::from(match only.addr.is_empty() {
+    if app.servers.len() == 1 {
+        let label = server_label(app, 0);
+        return Line::from(match label.is_empty() {
             true => format!("{version} "),
-            false => format!("{version} \u{2014} {} ", only.addr),
+            false => format!("{version} \u{2014} {label} "),
         });
     }
 
-    // Narrower forms, in order: the port goes first, when every server shares
-    // it and so it tells them apart from nothing; then the version.
-    let one_port = app
+    // Narrower forms, in order: the port goes first, when every server called
+    // by its address shares it and so it tells them apart from nothing; then
+    // the version.
+    let names: Vec<Option<String>> = (0..app.servers.len()).map(|i| server_name(app, i)).collect();
+    let unnamed: Vec<&str> = app
         .servers
-        .windows(2)
-        .all(|w| port(&w[0].addr) == port(&w[1].addr));
+        .iter()
+        .zip(&names)
+        .filter(|(_, name)| name.is_none())
+        .map(|(server, _)| server.addr.as_str())
+        .collect();
+    let one_port = unnamed.windows(2).all(|w| port(w[0]) == port(w[1]));
     let forms: &[(bool, bool)] = match one_port {
         // (version, port)
         true => &[(true, true), (true, false), (false, false)],
@@ -544,9 +555,10 @@ fn top_bar_title(app: &App, width: u16) -> Line<'static> {
             if i > 0 {
                 spans.push(Span::styled(" \u{2502} ", dim));
             }
-            let label = match with_port {
-                true => server.addr.clone(),
-                false => host(&server.addr).to_string(),
+            let label = match &names[i] {
+                Some(name) => name.clone(),
+                None if with_port => server.addr.clone(),
+                None => host(&server.addr).to_string(),
             };
             // Bold says which is on screen; colour says which needs looking
             // at, wherever it is. A healthy server off screen recedes.
@@ -582,6 +594,42 @@ fn host(addr: &str) -> &str {
 /// An address's port, if it names one.
 fn port(addr: &str) -> Option<&str> {
     addr.rsplit_once(':').map(|(_, port)| port)
+}
+
+/// The longest server name the server list shows whole; a longer one is cut
+/// to fit, with an ellipsis, so several still fit on one line.
+const MAX_SERVER_NAME: usize = 16;
+
+/// What the server list calls server `index`: its name, or its address.
+fn server_label(app: &App, index: usize) -> String {
+    server_name(app, index).unwrap_or_else(|| app.servers[index].addr.clone())
+}
+
+/// The name server `index` reports (`--name`), as the server list shows it.
+/// `None` without one, before its first `stats`, or when another server
+/// watched here reports the same name, so two entries never look alike: those
+/// are called by their address. A disconnected server keeps the name from its
+/// last `stats`, so the one in trouble is still called by it.
+fn server_name(app: &App, index: usize) -> Option<String> {
+    let name = reported_name(app.servers.get(index)?)?;
+    let shared = app
+        .servers
+        .iter()
+        .enumerate()
+        .any(|(i, server)| i != index && reported_name(server) == Some(name));
+    if shared {
+        return None;
+    }
+    Some(match name.chars().count() > MAX_SERVER_NAME {
+        true => format!("{}\u{2026}", truncate_name(name, MAX_SERVER_NAME - 1)),
+        false => name.to_string(),
+    })
+}
+
+/// The name a server reported in its last `stats`, if not empty.
+fn reported_name(server: &Server) -> Option<&str> {
+    let name = server.current.as_ref()?.server.name.as_str();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The colour a server takes in the server list when something about it wants
@@ -654,9 +702,16 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
     } else {
         format!("beanstalkd {}", s.version)
     };
-    let server_label = match s.name.as_str() {
-        "" => server_version,
-        name => format!("{server_version} \u{2014} {name}"),
+    // Whichever of its name and address the title doesn't show: the address
+    // under a title that calls it by name, or the name when the title gives
+    // the address because another server shares the name.
+    let other = match (server_name(app, app.active), reported_name(app.server())) {
+        (Some(_), _) => Some(app.server().addr.as_str()).filter(|addr| !addr.is_empty()),
+        (None, name) => name,
+    };
+    let server_label = match other {
+        Some(other) => format!("{server_version} \u{2014} {other}"),
+        None => server_version,
     };
 
     let identity = join_with(
@@ -2946,16 +3001,15 @@ mod tests {
         }
     }
 
-    /// The address we dialled titles the frame. It is the only identity of the
-    /// server the client is certain of — the reported hostname is the server's
-    /// own view, which in a container is the container ID.
+    /// A named server is called by its name in the title, and the bar under it
+    /// gives the address we dialled: the only place the client is certain of,
+    /// since the reported hostname is, in a container, the container ID.
     #[test]
-    fn the_title_names_the_server_we_dialled() {
+    fn the_title_names_the_server_and_the_bar_gives_the_address_we_dialled() {
         let app = busy_server_app();
-        assert!(
-            draw_frame(&app, 80, 30)[0].contains("test:11300"),
-            "no address in the title"
-        );
+        let frame = draw_frame(&app, 80, 30);
+        assert!(frame[0].ends_with("\u{2014} gr"), "no name in the title: {:?}", frame[0]);
+        assert!(frame[1].contains("\u{2014} test:11300 |"), "no address in the bar: {:?}", frame[1]);
     }
 
     /// An app watching `addrs`, each reporting the sample tubes, the first on
@@ -3055,6 +3109,74 @@ mod tests {
         let mixed = servers_app(&["hetz01:11300", "hetz01:11301"]);
         let narrow = line_text(&top_bar_title(&mixed, 40));
         assert!(narrow.contains("1 hetz01:11300 \u{2502} 2 hetz01:11301"), "{narrow:?}");
+    }
+
+    /// An app watching each `(addr, name)`, every one reporting `name`, the
+    /// first on screen.
+    fn named_app(servers: &[(&str, &str)]) -> App {
+        let mut app = App::new(servers.iter().map(|(addr, _)| addr.to_string()).collect());
+        for (i, (_, name)) in servers.iter().enumerate() {
+            let yaml = format!("version: tuber 0.19.0\nname: \"{name}\"\n");
+            app.update(
+                i,
+                Snapshot {
+                    server: ServerStats::from_yaml(&yaml),
+                    tubes: sample_tubes(),
+                    fetched_at: Instant::now(),
+                },
+            );
+        }
+        app
+    }
+
+    /// A server is called by its name, and without one by its address. The
+    /// first line under the title gives whichever the title doesn't.
+    #[test]
+    fn the_title_calls_a_server_by_its_name_and_the_bar_gives_its_address() {
+        let mut app =
+            named_app(&[("misc01:11300", "booko"), ("hetz01:11300", "gr"), ("hetz01:11332", "")]);
+        let title = line_text(&top_bar_title(&app, 120));
+        assert!(title.contains("1 booko \u{2502} 2 gr \u{2502} 3 hetz01:11332"), "{title:?}");
+        let bar = line_text(&top_bar_lines(&app)[0]);
+        assert!(bar.starts_with(" tuber 0.19.0 \u{2014} misc01:11300 |"), "{bar:?}");
+
+        app.switch_server(2);
+        let bar = line_text(&top_bar_lines(&app)[0]);
+        assert!(bar.starts_with(" tuber 0.19.0 |"), "the title has the address already: {bar:?}");
+
+        // Disconnected, it keeps the name from its last stats.
+        app.set_error(1, "Connect failed".to_string());
+        assert!(line_text(&top_bar_title(&app, 120)).contains("2 gr \u{2502}"));
+
+        let one = named_app(&[("misc01:11300", "booko")]);
+        assert!(line_text(&top_bar_title(&one, 120)).ends_with("\u{2014} booko "));
+    }
+
+    /// Two servers with one name would be two tabs alike, so both are called
+    /// by their address, and the bar gives the name.
+    #[test]
+    fn servers_sharing_a_name_are_called_by_their_address() {
+        let app = named_app(&[("hetz01:11300", "covers"), ("hetz01:11303", "covers"), ("x:1", "x")]);
+        let title = line_text(&top_bar_title(&app, 120));
+        assert!(title.contains("1 hetz01:11300 \u{2502} 2 hetz01:11303 \u{2502} 3 x"), "{title:?}");
+        let bar = line_text(&top_bar_lines(&app)[0]);
+        assert!(bar.starts_with(" tuber 0.19.0 \u{2014} covers |"), "{bar:?}");
+    }
+
+    /// Before its first stats a server has no name to go by.
+    #[test]
+    fn a_server_not_yet_heard_from_is_called_by_its_address() {
+        let app = App::new(vec!["misc01:11300".to_string(), "hetz01:11300".to_string()]);
+        let title = line_text(&top_bar_title(&app, 120));
+        assert!(title.contains("1 misc01:11300 \u{2502} 2 hetz01:11300"), "{title:?}");
+    }
+
+    /// A long name is cut, so several still fit on a line.
+    #[test]
+    fn a_long_server_name_is_cut_with_an_ellipsis() {
+        let app = named_app(&[("a:1", "splat-booko-production-eu"), ("b:1", "exactly-sixteen!")]);
+        let title = line_text(&top_bar_title(&app, 120));
+        assert!(title.contains("1 splat-booko-pro\u{2026} \u{2502} 2 exactly-sixteen!"), "{title:?}");
     }
 
     /// `←→` is offered only with somewhere to go, and at 80 columns it costs
