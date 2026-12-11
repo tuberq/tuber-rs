@@ -407,6 +407,93 @@ impl GroupStats {
     }
 }
 
+/// A `con:` key: how many of its jobs may run at once, and how many are
+/// (tuber 0.22.0).
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ConStats {
+    pub key: String,
+    /// The limit in force: `con-set`'s if it has one, else the strictest its
+    /// jobs declare. 0 pauses the key.
+    pub limit: u64,
+    /// True when `con-set` set the limit, rather than the key's jobs.
+    pub limit_set: bool,
+    /// The least time between starts of the key's jobs, in milliseconds; 0
+    /// for none. Deprecated in tuber 0.24.0, for `rate:` keys.
+    pub interval: u64,
+    /// How much of the interval is left, in milliseconds.
+    pub interval_left: u64,
+    /// Jobs reserved.
+    pub running: u64,
+    pub ready: u64,
+}
+
+impl ConStats {
+    pub fn from_yaml(yaml: &str) -> Self {
+        let m = parse_yaml_map(yaml);
+        Self {
+            key: get_str(&m, "key"),
+            limit: get_u64(&m, "limit"),
+            limit_set: get_bool(&m, "limit-set"),
+            interval: get_u64(&m, "interval"),
+            interval_left: get_u64(&m, "interval-left"),
+            running: get_u64(&m, "running"),
+            ready: get_u64(&m, "ready"),
+        }
+    }
+}
+
+/// A `rate:` key: how often its jobs may start (tuber 0.24.0).
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RateStats {
+    pub key: String,
+    /// The least time between starts of the key's jobs, in milliseconds; 0
+    /// for none, which holds nothing back.
+    pub interval: u64,
+    /// How much of the interval is left, in milliseconds.
+    pub interval_left: u64,
+    pub ready: u64,
+}
+
+impl RateStats {
+    pub fn from_yaml(yaml: &str) -> Self {
+        let m = parse_yaml_map(yaml);
+        Self {
+            key: get_str(&m, "key"),
+            interval: get_u64(&m, "interval"),
+            interval_left: get_u64(&m, "interval-left"),
+            ready: get_u64(&m, "ready"),
+        }
+    }
+}
+
+/// The job an `idp:` key names in a tube (tuber 0.23.0).
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct IdpStats {
+    pub tube: String,
+    pub key: String,
+    pub id: u64,
+    /// The job's state, or `deleted` while the key's TTL outlasts the job.
+    pub state: String,
+    /// Seconds until a deleted job's key is free again; 0 for a live job.
+    pub cooldown_left: u64,
+}
+
+impl IdpStats {
+    pub fn from_yaml(yaml: &str) -> Self {
+        let m = parse_yaml_map(yaml);
+        Self {
+            tube: get_str(&m, "tube"),
+            key: get_str(&m, "key"),
+            id: get_u64(&m, "id"),
+            state: get_str(&m, "state"),
+            cooldown_left: get_u64(&m, "cooldown-left"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,6 +693,31 @@ queue-time-samples: 28089
 pub struct Snapshot {
     pub server: ServerStats,
     pub tubes: Vec<TubeStats>,
+    /// The `con:` keys with settings, by name. Empty from a server without
+    /// them: beanstalkd, or tuber before 0.22.0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cons: Vec<ConStats>,
+    /// The `rate:` keys with an interval, by name (tuber 0.24.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rates: Vec<RateStats>,
+    /// Keys the server has past those in `cons` and `rates`, which hold a
+    /// limited number.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub keys_omitted: usize,
     #[cfg_attr(feature = "serde", serde(skip, default = "Instant::now"))]
     pub fetched_at: Instant,
+}
+
+impl Snapshot {
+    /// A snapshot taken now, of a server with no keys set.
+    pub fn new(server: ServerStats, tubes: Vec<TubeStats>) -> Self {
+        Self {
+            server,
+            tubes,
+            cons: Vec::new(),
+            rates: Vec::new(),
+            keys_omitted: 0,
+            fetched_at: Instant::now(),
+        }
+    }
 }

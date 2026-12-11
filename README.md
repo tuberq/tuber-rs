@@ -74,6 +74,18 @@ tuber-cli peek 42
 tuber-cli drain
 tuber-cli undrain
 
+# What's holding jobs back: a concurrency key's limit (tuber 0.22.0), a rate
+# key's interval (0.24.0), or an unfinished group (0.23.0)
+tuber-cli list-cons               # the keys with a limit set in the server
+tuber-cli stats-con shopify
+tuber-cli list-rates
+tuber-cli stats-rate shopify
+tuber-cli list-groups
+tuber-cli stats-group batch-1
+
+# The job an idempotency key names (tuber 0.23.0); exits 3 if there is none
+tuber-cli stats-idp emails welcome-42
+
 # Recurring schedules (tuber only): inspect them...
 tuber-cli list-schedules --owner splat
 tuber-cli stats-schedule splat rollup
@@ -95,6 +107,10 @@ together; see `skill/SKILL.md`.
 A job body that is UTF-8 comes out as `"body"`; one that isn't comes out
 base64-encoded as `"body_base64"`, since a JSON string can't hold arbitrary
 bytes.
+
+`list-cons` lists only keys with settings of their own. One that only jobs name
+(`--concurrency user-42`) isn't listed, as there may be one per user, but
+`stats-con user-42` shows it while it has jobs. An `interval` is in milliseconds.
 
 Idempotency keys, group names and concurrency keys take letters, digits and
 `- + / ; . $ _ ( )`. A colon is refused rather than sent, because tuber would
@@ -228,6 +244,18 @@ memory, disk, WAL and TOAST headroom, recurring schedules, command counts, host.
 From tuber 0.18.0 a `batches` line under the command counts says how many
 `put-batch`, `reserve-batch` and `delete-batch` commands carried them, once a
 client has sent one.
+A `con` line for each concurrency key with a limit set in the server (tuber
+0.22.0), and a `rate` line for each rate key with an interval (0.24.0), say what
+the key allows and how many ready jobs it has, which is usually why a worker is
+idle while jobs wait. The two share a line when they have the same name, and a
+key paused with `limit=0` comes first:
+
+```
+con      imports  PAUSED · 0 running · 12 ready
+rate     mailgun  2 ready · every 500ms
+con+rate shopify  1/4 running · 2 ready · every 10.0s · next in 4.2s
+```
+
 Memory headroom counts schedule entries as well as job bodies, since tuber
 charges both to `--max-jobs-size`:
 

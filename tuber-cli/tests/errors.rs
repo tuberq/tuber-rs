@@ -86,7 +86,7 @@ fn a_bad_argument_exits_2_with_no_server_up() {
     let bad_entry = format!("{dir}/bad-entry.json");
     std::fs::write(&bad_entry, r#"[{"name":"r","tube":"two words","spec":"@daily","body":"x"}]"#).unwrap();
     let missing = format!("{dir}/no-such-schedule-file.json");
-    let cases: [(&[&str], &str, i32); 10] = [
+    let cases: [(&[&str], &str, i32); 14] = [
         (&["stats-tube", "two words"], "INVALID_INPUT", 2),
         (&["put", "--tube", "two words", "x"], "INVALID_INPUT", 2),
         (&["put", "--group", "two words", "x"], "INVALID_INPUT", 2),
@@ -94,6 +94,10 @@ fn a_bad_argument_exits_2_with_no_server_up() {
         (&["reserve", "--tube", "two words"], "INVALID_INPUT", 2),
         (&["peek-ready", "--tube", "two words"], "INVALID_INPUT", 2),
         (&["stats-group", "two words"], "INVALID_INPUT", 2),
+        (&["stats-con", "two words"], "INVALID_INPUT", 2),
+        (&["stats-rate", "two words"], "INVALID_INPUT", 2),
+        (&["stats-idp", "two words", "key"], "INVALID_INPUT", 2),
+        (&["stats-idp", "emails", "two words"], "INVALID_INPUT", 2),
         (&["stats-schedule", "ops", "two words"], "INVALID_INPUT", 2),
         (&["schedule-sync", "ops", &bad_entry], "INVALID_INPUT", 2),
         (&["schedule-sync", "ops", &missing], "ERROR", 1),

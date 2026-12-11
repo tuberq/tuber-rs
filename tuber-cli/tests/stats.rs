@@ -74,3 +74,61 @@ fn a_server_that_does_not_count_them_reads_zero() {
     let v = stats_json("---\nid: 7\ntube: \"emails\"\nstate: \"ready\"\ntimeouts: 1\n", &["stats-job", "7"]);
     assert_eq!(v["disconnects"], 0);
 }
+
+/// The keys' stats, from a tuber 0.24.0: a limit and how much of it is in use,
+/// or a pace.
+#[test]
+fn stats_con_and_stats_rate_show_a_keys_settings() {
+    let v = stats_json(
+        "---\nkey: \"shopify\"\nlimit: 4\nlimit-set: true\ninterval: 0\ninterval-left: 0\n\
+         running: 1\nready: 2\n",
+        &["stats-con", "shopify"],
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "key": "shopify", "limit": 4, "limit_set": true, "interval": 0, "interval_left": 0,
+            "running": 1, "ready": 2,
+        })
+    );
+    let v = stats_json(
+        "---\nkey: \"shopify\"\ninterval: 60000\ninterval-left: 59999\nready: 2\n",
+        &["stats-rate", "shopify"],
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({ "key": "shopify", "interval": 60000, "interval_left": 59999, "ready": 2 })
+    );
+}
+
+#[test]
+fn stats_idp_shows_the_job_a_key_names() {
+    let v = stats_json(
+        "---\ntube: \"emails\"\nkey: \"welcome-42\"\nid: 5\nstate: ready\ncooldown-left: 0\n",
+        &["stats-idp", "emails", "welcome-42"],
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "tube": "emails", "key": "welcome-42", "id": 5, "state": "ready", "cooldown_left": 0,
+        })
+    );
+}
+
+/// Names alone, as `list-tubes` gives them, and a key of digits is still one.
+#[test]
+fn the_key_and_group_lists_are_arrays_of_names() {
+    for command in ["list-cons", "list-rates", "list-groups"] {
+        let v = stats_json("---\n- shopify\n- 12345\n", &[command]);
+        assert_eq!(v, serde_json::json!(["shopify", "12345"]), "{command}");
+        assert_eq!(stats_json("---\n", &[command]), serde_json::json!([]), "{command}");
+    }
+}
+
+/// A server too old for one says so, as it does for any other command.
+#[test]
+fn a_server_without_keys_refuses_the_query() {
+    let out = tuber_cli(&scripted_server(&[b"UNKNOWN_COMMAND\r\n"]), &["list-rates"], b"");
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("UNKNOWN_COMMAND"));
+}

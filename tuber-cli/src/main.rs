@@ -240,6 +240,42 @@ enum Command {
         name: String,
     },
 
+    /// List the unfinished job groups (tuber 0.23.0)
+    ListGroups,
+
+    /// Show a concurrency key's limit, and its running and ready jobs (tuber 0.22.0)
+    StatsCon {
+        /// Concurrency key
+        key: String,
+    },
+
+    /// List the concurrency keys with settings in the server (tuber 0.22.0)
+    ///
+    /// Only those: a key that jobs name isn't listed until con-set gives it a
+    /// limit or interval, though stats-con shows it.
+    ListCons,
+
+    /// Show a rate key's interval and ready jobs (tuber 0.24.0)
+    StatsRate {
+        /// Rate key
+        key: String,
+    },
+
+    /// List the rate keys with an interval (tuber 0.24.0)
+    ListRates,
+
+    /// Show the job an idempotency key names in a tube (tuber 0.23.0)
+    ///
+    /// Its state is "deleted" while the key's TTL outlasts the job. Exits 3,
+    /// NOT_FOUND, when a put with the key would queue a new job.
+    StatsIdp {
+        /// Tube name
+        tube: String,
+
+        /// Idempotency key
+        key: String,
+    },
+
     /// Delete all jobs in a tube
     FlushTube {
         /// Tube name
@@ -422,6 +458,12 @@ fn prepare(command: &Command) -> anyhow::Result<Input> {
         | Command::Reserve { tube: Some(tube), .. }
         | Command::ReserveBatch { tube: Some(tube), .. } => check_name("tube name", tube)?,
         Command::StatsGroup { name } => check_name("group name", name)?,
+        Command::StatsCon { key } => check_name("concurrency key", key)?,
+        Command::StatsRate { key } => check_name("rate key", key)?,
+        Command::StatsIdp { tube, key } => {
+            check_name("tube name", tube)?;
+            check_name("idempotency key", key)?;
+        }
         Command::ListSchedules { owner: Some(owner) } => check_name("schedule owner", owner)?,
         Command::StatsSchedule { owner, name } => {
             check_name("schedule owner", owner)?;
@@ -659,6 +701,36 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 
         Command::StatsGroup { name } => {
             let stats = client.stats_group(&name).await?;
+            output(&cli.format, &stats)?;
+        }
+
+        Command::ListGroups => {
+            let groups = client.list_groups().await?;
+            output(&cli.format, &groups)?;
+        }
+
+        Command::StatsCon { key } => {
+            let stats = client.stats_con(&key).await?;
+            output(&cli.format, &stats)?;
+        }
+
+        Command::ListCons => {
+            let keys = client.list_cons().await?;
+            output(&cli.format, &keys)?;
+        }
+
+        Command::StatsRate { key } => {
+            let stats = client.stats_rate(&key).await?;
+            output(&cli.format, &stats)?;
+        }
+
+        Command::ListRates => {
+            let keys = client.list_rates().await?;
+            output(&cli.format, &keys)?;
+        }
+
+        Command::StatsIdp { tube, key } => {
+            let stats = client.stats_idp(&tube, &key).await?;
             output(&cli.format, &stats)?;
         }
 

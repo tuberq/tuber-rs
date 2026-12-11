@@ -3,7 +3,8 @@ use crate::app::{
     plural, App, Mode, PromptKind, Selection, Server, ServerRates,
 };
 use crate::theme::Background;
-use tuber_lib::model::{ServerStats, TubeStats};
+use std::collections::BTreeMap;
+use tuber_lib::model::{ConStats, RateStats, ServerStats, Snapshot, TubeStats};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -28,6 +29,9 @@ const CHART_MIN_ROWS: usize = 4;
 const STATS_FIXED: usize = 3;
 /// Width of the dim label starting each detail line.
 const DETAIL_LABEL: usize = 9;
+/// Columns a `con:` or `rate:` key's name keeps in the server's detail,
+/// however narrow the terminal.
+const MIN_KEY_NAME: usize = 8;
 /// What separates the top bar's fields. Wider than the detail pane's middot
 /// because the bar's fields are whole clauses rather than value-and-unit pairs.
 const BAR_SEP: &str = " | ";
@@ -251,7 +255,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     // why this is one match on the selection rather than a probe per case.
     let detail = match &app.server().selected {
         Some(Selection::Server) => match app.server().current.as_ref() {
-            Some(snap) => server_detail_lines(&snap.server, rates),
+            Some(snap) => server_detail_lines(snap, rates, area.width as usize),
             None => Vec::new(),
         },
         Some(Selection::Tube(_)) => match app.selected_tube() {
@@ -620,10 +624,7 @@ fn server_name(app: &App, index: usize) -> Option<String> {
     if shared {
         return None;
     }
-    Some(match name.chars().count() > MAX_SERVER_NAME {
-        true => format!("{}\u{2026}", truncate_name(name, MAX_SERVER_NAME - 1)),
-        false => name.to_string(),
-    })
+    Some(elided(name, MAX_SERVER_NAME))
 }
 
 /// The name a server reported in its last `stats`, if not empty.
@@ -1669,7 +1670,8 @@ fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
 /// body tallies, the command totals, the host triple — and to the fast/slow
 /// threshold, which is server configuration and so belongs here rather than
 /// restated on every tube's runtime line.
-fn server_detail_lines(server: &ServerStats, rates: ServerRates) -> Vec<DetailLine> {
+fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec<DetailLine> {
+    let server = &snap.server;
     let mut lines = Vec::new();
 
     lines.push(DetailLine {
@@ -1828,6 +1830,8 @@ fn server_detail_lines(server: &ServerStats, rates: ServerRates) -> Vec<DetailLi
         lines.push(DetailLine { label: "requeued", spans: requeued });
     }
 
+    lines.extend(key_detail_lines(snap, width));
+
     // Bodies of deleted jobs that startup dropped. TOAST deletes are index-only
     // until compaction rewrites the segment, so every restart finds them again:
     // a count of delete volume, not damage. The orphan and stranded passes
@@ -1921,6 +1925,104 @@ fn server_detail_lines(server: &ServerStats, rates: ServerRates) -> Vec<DetailLi
     lines
 }
 
+/// A line for each key with settings, `con:` and `rate:` keys of one name
+/// sharing theirs: what it allows, and what it is holding back. A worker
+/// sitting idle beside ready jobs is usually one of these doing as it was
+/// told, and nothing else on screen says so.
+///
+/// The names are in a column as wide as the longest, or as a pane `width`
+/// columns wide has room for. They're cut only for want of it: an app's keys
+/// tend to share a prefix, and cut short they would all look alike.
+///
+/// Empty from a server with no keys set, or too old to have them.
+fn key_detail_lines(snap: &Snapshot, width: usize) -> Vec<DetailLine> {
+    let mut by_name: BTreeMap<&str, (Option<&ConStats>, Option<&RateStats>)> = BTreeMap::new();
+    for con in &snap.cons {
+        by_name.entry(&con.key).or_default().0 = Some(con);
+    }
+    for rate in &snap.rates {
+        by_name.entry(&rate.key).or_default().1 = Some(rate);
+    }
+    let mut keys: Vec<_> = by_name
+        .into_iter()
+        .map(|(name, (con, rate))| (name, con, rate, key_spans(con, rate)))
+        .collect();
+    // Paused keys first, so a squeezed pane drops them last: theirs are the
+    // jobs that won't run until somebody does something.
+    keys.sort_by_key(|(_, con, _, _)| con.is_none_or(|c| c.limit > 0));
+
+    const GAP: &str = "  ";
+    let widest = keys.iter().map(|(_, _, _, spans)| spans.iter().map(Span::width).sum()).max().unwrap_or(0);
+    let room = width.saturating_sub(1 + DETAIL_LABEL + GAP.len() + widest).max(MIN_KEY_NAME);
+    let longest = keys.iter().map(|(name, ..)| name.chars().count()).max().unwrap_or(0);
+    let name_width = longest.min(room);
+    let mut lines: Vec<DetailLine> = keys
+        .into_iter()
+        .map(|(name, con, rate, rest)| {
+            let mut spans = vec![Span::raw(format!("{:<name_width$}{GAP}", elided(name, name_width)))];
+            spans.extend(rest);
+            let label = match (con, rate) {
+                (Some(_), Some(_)) => "con+rate",
+                (Some(_), None) => "con",
+                _ => "rate",
+            };
+            DetailLine { label, spans }
+        })
+        .collect();
+    if snap.keys_omitted > 0 {
+        lines.push(DetailLine {
+            label: "keys",
+            spans: pair(format_number(snap.keys_omitted as u64), "more not shown"),
+        });
+    }
+    lines
+}
+
+/// What a key allows and is holding back, for the `con:` key and the `rate:`
+/// key of one name, or whichever of them there is.
+fn key_spans(con: Option<&ConStats>, rate: Option<&RateStats>) -> Vec<Span<'static>> {
+    let count = |n: u64, what: &str| pair(format_number(n), what);
+    let timed = |what: &str, ms: u64| match ms {
+        0 => Vec::new(),
+        ms => vec![
+            Span::styled(format!("{what} "), Style::default().fg(Color::DarkGray)),
+            Span::raw(format_duration(ms as f64 / 1000.0)),
+        ],
+    };
+
+    let mut parts = Vec::new();
+    match con {
+        Some(con) if con.limit == 0 => {
+            let paused = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+            parts.push(vec![Span::styled("PAUSED", paused)]);
+            parts.push(count(con.running, "running"));
+        }
+        Some(con) => parts.push(pair(
+            format!("{}/{}", format_number(con.running), format_number(con.limit)),
+            "running",
+        )),
+        None => {}
+    }
+    // One count where the keys are on the same jobs, as a shared name says
+    // they most likely are. Where they aren't, each has its own.
+    match (con.map(|c| c.ready), rate.map(|r| r.ready)) {
+        (Some(con), Some(rate)) if con != rate => {
+            parts.push(count(con, "con ready"));
+            parts.push(count(rate, "rate ready"));
+        }
+        (con, rate) => parts.extend(con.or(rate).map(|n| count(n, "ready"))),
+    }
+    // A con: key's own interval is deprecated in 0.24.0 for rate:, but before
+    // it the only pace a key could have, and in force wherever it's set. A
+    // job held by two waits for the longer.
+    let interval = con.map_or(0, |c| c.interval).max(rate.map_or(0, |r| r.interval));
+    let left = con.map_or(0, |c| c.interval_left).max(rate.map_or(0, |r| r.interval_left));
+    parts.push(timed("every", interval));
+    // Under a second it's a different figure by the next poll.
+    parts.push(timed("next in", if left < 1000 { 0 } else { left }));
+    joined(parts)
+}
+
 /// `part` as a percentage of `whole`, for the used-of-available figures the top
 /// bar and the server pane both report.
 fn percent(part: u64, whole: u64) -> f64 {
@@ -2007,6 +2109,15 @@ fn truncate_name(name: &str, max_len: usize) -> &str {
     }
 }
 
+/// A name clipped to `max_len` display columns as [`truncate_name`] does, with
+/// an ellipsis to show for it.
+fn elided(name: &str, max_len: usize) -> String {
+    match name.chars().count() > max_len {
+        true => format!("{}\u{2026}", truncate_name(name, max_len - 1)),
+        false => name.to_string(),
+    }
+}
+
 fn queue_change_indicator(prev_total: u64, curr_total: u64) -> (&'static str, Color) {
     let diff = curr_total as i64 - prev_total as i64;
     let abs_diff = diff.unsigned_abs();
@@ -2072,7 +2183,6 @@ mod tests {
     use ratatui::Terminal;
     use std::time::Instant;
     use crate::app::Selection;
-    use tuber_lib::model::Snapshot;
 
     /// Rows the chart is left with, given the split.
     fn chart_rows(avail: usize, bottom: usize) -> usize {
@@ -2300,15 +2410,14 @@ mod tests {
 
     fn sample_app(tubes: Vec<TubeStats>) -> App {
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
-            server: ServerStats::from_yaml(
+        app.update(0, Snapshot::new(
+            ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 2103009\n\
                  current-jobs-urgent: 342\ncurrent-jobs-reserved: 381\n\
                  current-jobs-delayed: 30\ncurrent-jobs-buried: 2196\n",
             ),
             tubes,
-            fetched_at: Instant::now(),
-        });
+        ));
         app
     }
 
@@ -2663,6 +2772,141 @@ mod tests {
         assert!(detail_line(&lines, "commands").unwrap().contains("2.2M puts"), "no commands");
     }
 
+    /// A `con:` key held to `limit`, and a `rate:` key, its interval in ms.
+    fn con(key: &str, limit: u64, running: u64, ready: u64) -> ConStats {
+        ConStats::from_yaml(&format!(
+            "---\nkey: \"{key}\"\nlimit: {limit}\nlimit-set: true\ninterval: 0\n\
+             interval-left: 0\nrunning: {running}\nready: {ready}\n"
+        ))
+    }
+
+    fn rate(key: &str, interval: u64, left: u64, ready: u64) -> RateStats {
+        RateStats::from_yaml(&format!(
+            "---\nkey: \"{key}\"\ninterval: {interval}\ninterval-left: {left}\nready: {ready}\n"
+        ))
+    }
+
+    /// The key lines a server's pane has, as text, for the keys `set` gives it.
+    fn key_lines(set: impl FnOnce(&mut Snapshot)) -> Vec<String> {
+        let mut app = busy_server_app();
+        app.server_mut().selected = Some(Selection::Server);
+        set(app.server_mut().current.as_mut().unwrap());
+        draw_frame(&app, 80, 50)
+            .into_iter()
+            .filter(|l| [" con ", " rate ", " con+rate ", " keys "].iter().any(|label| l.starts_with(label)))
+            .collect()
+    }
+
+    /// Why a worker sits idle beside ready jobs: the `con:` key they share is
+    /// full, or the `rate:` key is waiting out its interval.
+    #[test]
+    fn the_server_pane_lists_the_keys_with_settings() {
+        let lines = key_lines(|snap| {
+            snap.cons = vec![con("shopify", 4, 4, 1500)];
+            snap.rates = vec![rate("mailgun", 500, 312, 2), rate("isbndb", 60_000, 43_000, 9)];
+        });
+        assert_eq!(
+            lines,
+            [
+                " rate     isbndb   9 ready \u{00b7} every 60.0s \u{00b7} next in 43.0s",
+                // Under a second to go isn't worth saying: it's over by the
+                // next poll.
+                " rate     mailgun  2 ready \u{00b7} every 500ms",
+                " con      shopify  4/4 running \u{00b7} 1.5K ready",
+            ]
+        );
+        // Not a line about having none.
+        assert!(key_lines(|_| {}).is_empty());
+    }
+
+    /// An app that holds a supplier to so many jobs at once, and so often,
+    /// tends to call both keys after it, and the same jobs carry the two.
+    #[test]
+    fn a_con_and_a_rate_key_of_one_name_share_a_line() {
+        let lines = key_lines(|snap| {
+            snap.cons = vec![con("mailgun", 1, 0, 0), con("shopify", 4, 1, 2)];
+            snap.rates = vec![rate("isbndb", 500, 0, 3), rate("shopify", 10_000, 9_000, 2)];
+        });
+        assert_eq!(
+            lines,
+            [
+                " rate     isbndb   3 ready \u{00b7} every 500ms",
+                " con      mailgun  0/1 running \u{00b7} 0 ready",
+                " con+rate shopify  1/4 running \u{00b7} 2 ready \u{00b7} every 10.0s \u{00b7} next in 9.0s",
+            ]
+        );
+
+        // Only a name in common, though: the two can be on different jobs.
+        let lines = key_lines(|snap| {
+            snap.cons = vec![con("shopify", 4, 1, 2)];
+            snap.rates = vec![rate("shopify", 500, 0, 5)];
+        });
+        assert_eq!(
+            lines,
+            [" con+rate shopify  1/4 running \u{00b7} 2 con ready \u{00b7} 5 rate ready \u{00b7} every 500ms"]
+        );
+    }
+
+    /// `con-set limit=0` pauses a key. "0/0 running" would not read as that,
+    /// and it's the one key that never starts again by itself, so it's first.
+    #[test]
+    fn a_paused_key_says_so_and_comes_first() {
+        let set = |snap: &mut Snapshot| snap.cons = vec![con("api", 4, 1, 0), con("shopify", 0, 1, 12)];
+        let lines = key_lines(set);
+        assert_eq!(
+            lines,
+            [
+                " con      shopify  PAUSED \u{00b7} 1 running \u{00b7} 12 ready",
+                " con      api      1/4 running \u{00b7} 0 ready",
+            ]
+        );
+    }
+
+    /// A `con:` key's own interval is deprecated, but on tuber 0.22 and 0.23
+    /// it's the only kind, so what it holds back still has to be explained.
+    #[test]
+    fn a_con_keys_own_interval_is_shown_while_set() {
+        let lines = key_lines(|snap| {
+            snap.cons = vec![ConStats { interval: 500, ..con("api", 1, 0, 5) }];
+        });
+        assert_eq!(lines, [" con      api  0/1 running \u{00b7} 5 ready \u{00b7} every 500ms"]);
+    }
+
+    /// An app's keys share a prefix and differ at the end, which a name cut
+    /// at a fixed length lost: these two read the same.
+    #[test]
+    fn a_key_is_named_whole_where_there_is_room() {
+        let lines = key_lines(|snap| {
+            snap.cons = vec![con("feedfetch-northern-press", 2, 1, 0), con("feedfetch-northern-press-au", 2, 0, 3)];
+            snap.rates = vec![rate("feedfetch-northern-press-nz", 10_000, 9_000, 3)];
+        });
+        assert_eq!(
+            lines,
+            [
+                " con      feedfetch-northern-press     1/2 running \u{00b7} 0 ready",
+                " con      feedfetch-northern-press-au  0/2 running \u{00b7} 3 ready",
+                " rate     feedfetch-northern-press-nz  3 ready \u{00b7} every 10.0s \u{00b7} next in 9.0s",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_key_lines_fit_eighty_columns() {
+        let long = "customer-account-synchronisation";
+        let lines = key_lines(|snap| {
+            snap.cons = vec![con(long, 100, 100, 999_949)];
+            snap.rates = vec![rate(long, 86_400_000, 86_399_000, 999_949)];
+            snap.keys_omitted = 9_800;
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            // The frame is 80 wide, so a line cut short loses its last unit.
+            assert!(["next in 24.0h", "not shown"].iter().any(|end| line.ends_with(end)), "{line:?}");
+        }
+        assert!(lines[0].contains(" custome\u{2026}  "), "{:?}", lines[0]);
+        assert_eq!(lines[1], " keys     9.8K more not shown");
+    }
+
     /// A server with every optional field populated.
     fn busy_server_app() -> App {
         let server = ServerStats::from_yaml(
@@ -2685,7 +2929,7 @@ mod tests {
              processing-time-fast-threshold: 0.1\n",
         );
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
+        app.update(0, Snapshot::new(server, sample_tubes()));
         app
     }
 
@@ -2699,7 +2943,7 @@ mod tests {
              current-schedules: 9\ncurrent-schedules-size: 300\ntcp-keepalive: 60\n",
         );
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot { server, tubes: sample_tubes(), fetched_at: Instant::now() });
+        app.update(0, Snapshot::new(server, sample_tubes()));
         app.server_mut().selected = Some(Selection::Server);
         let lines = draw_frame(&app, 100, 34);
         let frame = lines.join("\n");
@@ -2717,16 +2961,20 @@ mod tests {
     /// so every label either pane can produce must leave at least one space.
     #[test]
     fn every_detail_label_leaves_a_gap() {
-        let mut server = busy_server_app().servers.remove(0).current.unwrap().server;
-        server.current_schedules = 9;
-        server.tcp_keepalive = 60;
+        let mut snap = busy_server_app().servers.remove(0).current.unwrap();
+        snap.server.current_schedules = 9;
+        snap.server.tcp_keepalive = 60;
+        snap.cons = vec![con("api", 4, 1, 2)];
+        snap.rates = vec![rate("api", 500, 0, 2)];
+        snap.keys_omitted = 1;
         let mut tube = rich_tube();
         tube.total_idp_dedups_buried = 1;
         tube.pause = 60;
         tube.pause_time_left = 30;
         let labels: Vec<&str> = server_detail_lines(
-            &server,
+            &snap,
             ServerRates { puts: 1.0, reserves: 1.0, deletes: 1.0, timeouts: 1.0, disconnects: 1.0 },
+            80,
         )
             .into_iter()
             .chain(tube_detail_lines(&tube))
@@ -2775,21 +3023,22 @@ mod tests {
             line.spans.iter().any(|s| matches!(s.style.fg, Some(Color::Red | Color::Yellow)))
         };
         let text = |line: &DetailLine| line.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
-        let mut server = busy_server_app().servers.remove(0).current.unwrap().server;
+        let mut snap = busy_server_app().servers.remove(0).current.unwrap();
+        let server = &mut snap.server;
         server.toast_bodies_dropped_corrupted = 0;
         server.recovered_missing_bodies = 0;
         server.reclaimed_orphan_bodies = 25_296;
         server.reclaimed_stranded_bodies = 4;
 
-        let lines = server_detail_lines(&server, ServerRates::default());
+        let lines = server_detail_lines(&snap, ServerRates::default(), 80);
         assert!(!lines.iter().any(|l| l.label == "repairs" || l.label == "lost"), "routine cleanup raised an alarm");
         let cleanup = lines.iter().find(|l| l.label == "cleanup").expect("no cleanup line");
         assert!(text(cleanup).contains("25.3K deleted bodies reclaimed"), "cleanup reads {:?}", text(cleanup));
         assert!(!alarming(cleanup), "cleanup is coloured as a warning");
 
-        server.recovered_missing_bodies = 3;
-        server.toast_bodies_dropped_corrupted = 2;
-        let lines = server_detail_lines(&server, ServerRates::default());
+        snap.server.recovered_missing_bodies = 3;
+        snap.server.toast_bodies_dropped_corrupted = 2;
+        let lines = server_detail_lines(&snap, ServerRates::default(), 80);
         let lost = lines.iter().find(|l| l.label == "lost").expect("no lost line");
         assert!(text(lost).contains("3 jobs, body missing"), "lost reads {:?}", text(lost));
         assert!(text(lost).contains("2 bodies corrupt"), "lost reads {:?}", text(lost));
@@ -2820,11 +3069,10 @@ mod tests {
         };
         let t0 = Instant::now();
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot { server: server(10, 0), tubes: sample_tubes(), fetched_at: t0 });
+        app.update(0, Snapshot { fetched_at: t0, ..Snapshot::new(server(10, 0), sample_tubes()) });
         app.update(0, Snapshot {
-            server: server(14, 6),
-            tubes: sample_tubes(),
             fetched_at: t0 + std::time::Duration::from_secs(2),
+            ..Snapshot::new(server(14, 6), sample_tubes())
         });
         app.server_mut().selected = Some(Selection::Server);
         let lines = draw_frame(&app, 80, 34);
@@ -2845,11 +3093,7 @@ mod tests {
     fn the_server_pane_counts_batch_commands_once_there_are_any() {
         let pane = |yaml: &str| {
             let mut app = App::new(vec!["test:11300".to_string()]);
-            app.update(0, Snapshot {
-                server: ServerStats::from_yaml(yaml),
-                tubes: sample_tubes(),
-                fetched_at: Instant::now(),
-            });
+            app.update(0, Snapshot::new(ServerStats::from_yaml(yaml), sample_tubes()));
             app.server_mut().selected = Some(Selection::Server);
             draw_frame(&app, 80, 34)
         };
@@ -3019,11 +3263,7 @@ mod tests {
         for server in 0..addrs.len() {
             app.update(
                 server,
-                Snapshot {
-                    server: ServerStats::from_yaml("version: tuber 0.18.0\n"),
-                    tubes: sample_tubes(),
-                    fetched_at: Instant::now(),
-                },
+                Snapshot::new(ServerStats::from_yaml("version: tuber 0.18.0\n"), sample_tubes()),
             );
         }
         app
@@ -3119,11 +3359,7 @@ mod tests {
             let yaml = format!("version: tuber 0.19.0\nname: \"{name}\"\n");
             app.update(
                 i,
-                Snapshot {
-                    server: ServerStats::from_yaml(&yaml),
-                    tubes: sample_tubes(),
-                    fetched_at: Instant::now(),
-                },
+                Snapshot::new(ServerStats::from_yaml(&yaml), sample_tubes()),
             );
         }
         app
@@ -3213,11 +3449,10 @@ mod tests {
     #[test]
     fn the_bar_shrinks_when_there_is_no_headroom_to_report() {
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
-            server: ServerStats::from_yaml("version: 1.13\ncurrent-connections: 1\n"),
-            tubes: vec![TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 2\n")],
-            fetched_at: Instant::now(),
-        });
+        app.update(0, Snapshot::new(
+            ServerStats::from_yaml("version: 1.13\ncurrent-connections: 1\n"),
+            vec![TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 2\n")],
+        ));
         assert_eq!(top_bar_lines(&app).len(), 1, "no storage means one line");
         assert_eq!(top_bar_lines(&busy_server_app()).len(), 2);
     }
@@ -3278,15 +3513,14 @@ mod tests {
             .filter(|t| t.name == "book" || t.name == "series")
             .collect();
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
+        app.update(0, Snapshot::new(
             // Nothing anywhere — tube or server — is urgent or reserved.
-            server: ServerStats::from_yaml(
+            ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 10004\n\
                  current-jobs-delayed: 1\ncurrent-jobs-buried: 145\n",
             ),
-            tubes: quiet,
-            fetched_at: Instant::now(),
-        });
+            quiet,
+        ));
         let header = &draw_chart(&app, 130, 13)[HEADER_LINE];
         for state in STATES.iter().map(|(header, _, _)| *header) {
             assert!(header.contains(state), "header dropped {state}: {header:?}");
@@ -3299,15 +3533,14 @@ mod tests {
     #[test]
     fn held_jobs_have_a_column_beside_delayed() {
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
-            server: ServerStats::from_yaml(
+        app.update(0, Snapshot::new(
+            ServerStats::from_yaml(
                 "version: tuber 0.17.0\ncurrent-jobs-delayed: 3\ncurrent-jobs-held: 4321\n",
             ),
-            tubes: vec![TubeStats::from_yaml(
+            vec![TubeStats::from_yaml(
                 "name: q\ncurrent-jobs-delayed: 3\ncurrent-jobs-held: 17\n",
             )],
-            fetched_at: Instant::now(),
-        });
+        ));
         let lines = draw_chart(&app, 130, 13);
         let header = &lines[HEADER_LINE];
         let (delay, held) = (header.find("delay").unwrap(), header.find("held"));
@@ -3343,11 +3576,10 @@ mod tests {
 
         let header_for = |tube: TubeStats| {
             let mut app = App::new(vec!["test:11300".to_string()]);
-            app.update(0, Snapshot {
-                server: ServerStats::from_yaml("version: tuber 0.13.0\ncurrent-jobs-ready: 5\n"),
-                tubes: vec![tube],
-                fetched_at: Instant::now(),
-            });
+            app.update(0, Snapshot::new(
+                ServerStats::from_yaml("version: tuber 0.13.0\ncurrent-jobs-ready: 5\n"),
+                vec![tube],
+            ));
             draw_chart(&app, 130, 13)[HEADER_LINE].clone()
         };
 
@@ -3364,14 +3596,13 @@ mod tests {
     #[test]
     fn the_totals_row_reports_the_server_not_the_screen() {
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
-            server: ServerStats::from_yaml(
+        app.update(0, Snapshot::new(
+            ServerStats::from_yaml(
                 "version: tuber 0.13.0\ncurrent-jobs-ready: 5\ncurrent-jobs-buried: 2196\n",
             ),
             // One tube, holding nothing buried at all.
-            tubes: vec![TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 5\n")],
-            fetched_at: Instant::now(),
-        });
+            vec![TubeStats::from_yaml("name: q\ncurrent-jobs-ready: 5\n")],
+        ));
         let lines = draw_chart(&app, 130, 13);
         let footer = lines.iter().find(|l| l.contains("server")).expect("no totals row");
         assert!(footer.contains("2.2K"), "totals row lacks the buried count: {footer:?}");

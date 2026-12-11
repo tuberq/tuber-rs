@@ -574,11 +574,7 @@ pub mod test_support {
 
     pub fn app_with(tubes: Vec<TubeStats>) -> App {
         let mut app = App::new(vec!["test:11300".to_string()]);
-        app.update(0, Snapshot {
-            server: ServerStats::from_yaml("version: tuber 0.14.2\n"),
-            tubes,
-            fetched_at: Instant::now(),
-        });
+        app.update(0, Snapshot::new(ServerStats::from_yaml("version: tuber 0.14.2\n"), tubes));
         app
     }
 }

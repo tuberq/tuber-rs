@@ -612,11 +612,10 @@ mod tests {
         for (server, name) in [(0, "q"), (1, "other")] {
             app.update(
                 server,
-                Snapshot {
-                    server: tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
-                    tubes: vec![tube(name, 0, 0, 0, 3)],
-                    fetched_at: std::time::Instant::now(),
-                },
+                Snapshot::new(
+                    tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
+                    vec![tube(name, 0, 0, 0, 3)],
+                ),
             );
         }
         app
@@ -682,11 +681,10 @@ mod tests {
         let mut app = two_servers();
         app.update(
             1,
-            Snapshot {
-                server: tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
-                tubes: vec![tube("fresh", 1, 0, 0, 0)],
-                fetched_at: std::time::Instant::now(),
-            },
+            Snapshot::new(
+                tuber_lib::model::ServerStats::from_yaml("version: tuber 0.18.0\n"),
+                vec![tube("fresh", 1, 0, 0, 0)],
+            ),
         );
         assert_eq!(app.tube_by_name("q").map(|t| t.name.as_str()), Some("q"));
         assert!(app.tube_by_name("fresh").is_none(), "server 2's tube is on screen");

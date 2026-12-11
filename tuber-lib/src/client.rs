@@ -1,11 +1,11 @@
 use crate::error::{Error, Result};
-use crate::model::{GroupStats, JobStats, ServerStats, Snapshot, TubeStats};
+use crate::model::{ConStats, GroupStats, IdpStats, JobStats, RateStats, ServerStats, Snapshot, TubeStats};
 use crate::name::{check_name, check_tag};
 use crate::parse::parse_yaml_list;
 use crate::schedule::{self, ScheduleEntry, ScheduleStats, ScheduleSyncError, SyncResult};
 use std::future::Future;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -180,6 +180,15 @@ impl ReserveMode {
 /// allocation.
 const MAX_BODY: usize = 1 << 30;
 
+/// The most commands sent in one write. A server that isn't read from stops
+/// reading, so a write too big for the sockets' buffers would leave each end
+/// waiting on the other.
+const PIPELINE: usize = 100;
+
+/// The most `con:` keys a snapshot asks about, and the most `rate:` keys. A
+/// server holds up to 10,000 of each, too many to ask for on every poll.
+const SNAPSHOT_KEYS: usize = 100;
+
 /// The largest weight [`TuberClient::watch_weighted`] takes.
 pub const MAX_WATCH_WEIGHT: u32 = 9999;
 
@@ -255,29 +264,56 @@ impl TuberClient {
         Ok(TubeStats::from_yaml(&body))
     }
 
+    /// The server's stats, its tubes', and its keys' with settings.
+    ///
+    /// Two round trips: one for the server and its lists, and one for
+    /// everything on them, or a few more past [`PIPELINE`] of those.
     pub async fn fetch_snapshot(&mut self) -> Result<Snapshot> {
-        let server = self.stats().await?;
-        let tube_names = self.list_tubes().await?;
-        let mut tubes = Vec::with_capacity(tube_names.len());
-        for name in &tube_names {
-            match self.stats_tube(name).await {
-                Ok(tube) => tubes.push(tube),
+        let commands = ["stats", "list-tubes", "list-cons", "list-rates"].map(String::from);
+        let mut replies = self.ask_all(&commands).await?.into_iter();
+        let mut next = || replies.next().expect("a reply to each command");
+        let server = ServerStats::from_yaml(&next()?);
+        // A name only a laxer server would list, which this client won't
+        // send, is left out.
+        let names = |yaml: &str| -> Vec<String> {
+            parse_yaml_list(yaml).into_iter().filter(|n| check_name("name", n).is_ok()).collect()
+        };
+        let tubes = names(&next()?);
+        // Refused by beanstalkd, and by a tuber too old to have them.
+        let mut cons = names(&next().unwrap_or_default());
+        let mut rates = names(&next().unwrap_or_default());
+        let mut keys_omitted = 0;
+        for keys in [&mut cons, &mut rates] {
+            // The server's order is a hash map's, and changes as keys come
+            // and go.
+            keys.sort();
+            keys_omitted += keys.len().saturating_sub(SNAPSHOT_KEYS);
+            keys.truncate(SNAPSHOT_KEYS);
+        }
+
+        let commands: Vec<String> = [("stats-tube", &tubes), ("stats-con", &cons), ("stats-rate", &rates)]
+            .into_iter()
+            .flat_map(|(command, names)| names.iter().map(move |name| format!("{command} {name}")))
+            .collect();
+        let mut replies = self.ask_all(&commands).await?.into_iter();
+        let mut snapshot = Snapshot::new(server, Vec::new());
+        for reply in replies.by_ref().take(tubes.len()) {
+            match reply {
+                Ok(yaml) => snapshot.tubes.push(TubeStats::from_yaml(&yaml)),
                 // Emptied, and so gone, since list-tubes named it.
                 Err(Error::NotFound) => {}
-                // A name only a laxer server would list, which this client
-                // won't send: refused before asking, so there is no asking.
-                Err(Error::InvalidInput(_)) => {}
                 Err(e) => return Err(e),
             }
         }
+        // A key refused is left out whatever the reason: the tubes are what a
+        // snapshot is for.
+        snapshot.cons = replies.by_ref().take(cons.len()).flatten().map(|yaml| ConStats::from_yaml(&yaml)).collect();
+        snapshot.rates = replies.flatten().map(|yaml| RateStats::from_yaml(&yaml)).collect();
+        snapshot.keys_omitted = keys_omitted;
         // Busiest first, so a caller that takes the head of the list gets the
         // tubes worth looking at. Callers that want another order re-sort.
-        tubes.sort_by_key(|t| std::cmp::Reverse(t.total_jobs));
-        Ok(Snapshot {
-            server,
-            tubes,
-            fetched_at: Instant::now(),
-        })
+        snapshot.tubes.sort_by_key(|t| std::cmp::Reverse(t.total_jobs));
+        Ok(snapshot)
     }
 
     /// Switch to a tube for subsequent put commands.
@@ -658,6 +694,69 @@ impl TuberClient {
         Ok(GroupStats::from_yaml(&body))
     }
 
+    /// The groups with jobs not yet deleted, or `aft:` jobs waiting on them
+    /// (tuber 0.23.0).
+    /// Sends: `list-groups\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    pub async fn list_groups(&mut self) -> Result<Vec<String>> {
+        self.send_line("list-groups").await?;
+        let body = self.read_ok_body().await?;
+        Ok(parse_yaml_list(&body))
+    }
+
+    /// A `con:` key's limit, and how many of its jobs are running and ready
+    /// (tuber 0.22.0).
+    /// Sends: `stats-con <key>\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    /// ([`Error::NotFound`] for a key with no settings and no jobs)
+    pub async fn stats_con(&mut self, key: &str) -> Result<ConStats> {
+        check_name("concurrency key", key)?;
+        self.send_line(&format!("stats-con {key}")).await?;
+        let body = self.read_ok_body().await?;
+        Ok(ConStats::from_yaml(&body))
+    }
+
+    /// The `con:` keys with settings of their own, from `con-set` (tuber
+    /// 0.22.0). A key only its jobs name isn't one, though [`stats_con`]
+    /// knows it.
+    /// Sends: `list-cons\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    ///
+    /// [`stats_con`]: Self::stats_con
+    pub async fn list_cons(&mut self) -> Result<Vec<String>> {
+        self.send_line("list-cons").await?;
+        let body = self.read_ok_body().await?;
+        Ok(parse_yaml_list(&body))
+    }
+
+    /// A `rate:` key's interval, and how many of its jobs are ready (tuber
+    /// 0.24.0).
+    /// Sends: `stats-rate <key>\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    /// ([`Error::NotFound`] for a key with no interval and no jobs)
+    pub async fn stats_rate(&mut self, key: &str) -> Result<RateStats> {
+        check_name("rate key", key)?;
+        self.send_line(&format!("stats-rate {key}")).await?;
+        let body = self.read_ok_body().await?;
+        Ok(RateStats::from_yaml(&body))
+    }
+
+    /// The `rate:` keys with an interval (tuber 0.24.0).
+    /// Sends: `list-rates\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    pub async fn list_rates(&mut self) -> Result<Vec<String>> {
+        self.send_line("list-rates").await?;
+        let body = self.read_ok_body().await?;
+        Ok(parse_yaml_list(&body))
+    }
+
+    /// The job an `idp:` key names in a tube, which a put with the key would
+    /// be dropped for (tuber 0.23.0).
+    /// Sends: `stats-idp <tube> <key>\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
+    /// ([`Error::NotFound`] when a put with the key would queue a job)
+    pub async fn stats_idp(&mut self, tube: &str, key: &str) -> Result<IdpStats> {
+        check_name("tube name", tube)?;
+        check_name("idempotency key", key)?;
+        self.send_line(&format!("stats-idp {tube} {key}")).await?;
+        let body = self.read_ok_body().await?;
+        Ok(IdpStats::from_yaml(&body))
+    }
+
     /// Flush all jobs from a tube.
     /// Sends: `flush-tube <tube>\r\n` — expects: `FLUSHED <count>\r\n`
     pub async fn flush_tube(&mut self, tube: &str) -> Result<u64> {
@@ -913,6 +1012,24 @@ impl TuberClient {
         let bytes: usize = self.parse_field(bytes, line).await?;
         let body = self.read_body(bytes).await?;
         Ok(Job { id, body })
+    }
+
+    /// Ask for several YAML replies at once rather than waiting on each, which
+    /// over a network is nearly all the time they take. Gives each command's
+    /// reply or refusal, in order. Every reply is read before this returns, so
+    /// a refusal leaves the connection in step.
+    async fn ask_all(&mut self, commands: &[String]) -> Result<Vec<Result<String>>> {
+        let mut replies = Vec::with_capacity(commands.len());
+        for commands in commands.chunks(PIPELINE) {
+            self.send_line(&commands.join("\r\n")).await?;
+            for _ in commands {
+                match self.read_ok_body().await {
+                    Err(e) if e.is_fatal() => return Err(e),
+                    reply => replies.push(reply),
+                }
+            }
+        }
+        Ok(replies)
     }
 
     async fn read_ok_body(&mut self) -> Result<String> {
@@ -1365,6 +1482,10 @@ mod tests {
             assert_refused(&format!("ignore {bad:?}"), c.ignore(bad).await);
             assert_refused(&format!("watch_only {bad:?}"), c.watch_only(bad).await);
             assert_refused(&format!("stats-group {bad:?}"), c.stats_group(bad).await);
+            assert_refused(&format!("stats-con {bad:?}"), c.stats_con(bad).await);
+            assert_refused(&format!("stats-rate {bad:?}"), c.stats_rate(bad).await);
+            assert_refused(&format!("stats-idp {bad:?}"), c.stats_idp(bad, "key").await);
+            assert_refused(&format!("stats-idp of {bad:?}"), c.stats_idp("tube", bad).await);
             assert_refused(&format!("flush-tube {bad:?}"), c.flush_tube(bad).await);
             assert_refused(&format!("flush-buried {bad:?}"), c.flush_buried(bad).await);
             assert_refused(&format!("pause-tube {bad:?}"), c.pause_tube(bad, 0).await);
@@ -1435,6 +1556,8 @@ mod tests {
         let (addr, server) = converse(&[
             b"OK 4\r\n---\n",
             b"OK 33\r\n---\n- default\n- gone\n- two words\n",
+            b"OK 4\r\n---\n",
+            b"OK 4\r\n---\n",
             b"OK 18\r\n---\nname: default\n",
             b"NOT_FOUND",
         ])
@@ -1448,7 +1571,204 @@ mod tests {
         // too, without asking.
         assert_eq!(
             server.await.unwrap(),
-            ["stats", "list-tubes", "stats-tube default", "stats-tube gone"]
+            ["stats", "list-tubes", "list-cons", "list-rates", "stats-tube default", "stats-tube gone"]
+        );
+    }
+
+    /// The TUI took a round trip for each tube, so 22 tubes a quarter of a
+    /// second away were polled every seven seconds rather than every 1.5. This
+    /// server answers nothing until it has been sent a whole round, so a
+    /// client that asks one at a time never hears back.
+    #[tokio::test]
+    async fn a_snapshot_takes_two_round_trips() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let tubes = "---\n- a\n- b\n- c\n";
+            for round in [
+                vec![ok("---\n"), ok(tubes), ok("---\n- api\n"), ok("---\n- api\n")],
+                vec![ok("---\nname: a\n"), ok("---\nname: b\n"), ok("---\nname: c\n"), ok("---\nkey: api\n"), ok("---\nkey: api\n")],
+            ] {
+                for _ in &round {
+                    lines.next_line().await.unwrap();
+                }
+                for reply in round {
+                    w.write_all(&reply).await.unwrap();
+                    w.write_all(b"\r\n").await.unwrap();
+                }
+            }
+        });
+        let mut c = TuberClient::connect_with_timeout(&addr, Some(Duration::from_secs(2))).await.unwrap();
+        let snap = c.fetch_snapshot().await.unwrap();
+        assert_eq!((snap.tubes.len(), snap.cons.len(), snap.rates.len()), (3, 1, 1));
+    }
+
+    /// More tubes than go in one write, so each write's replies have to be
+    /// read before the next.
+    #[tokio::test]
+    async fn a_snapshot_of_many_tubes_is_asked_for_in_parts() {
+        let names: Vec<String> = (0..2 * PIPELINE + 5).map(|i| format!("t{i}")).collect();
+        let list: String = names.iter().map(|n| format!("- {n}\n")).collect();
+        let mut replies = vec![ok("---\n"), ok(&format!("---\n{list}")), ok("---\n"), ok("---\n")];
+        replies.extend(names.iter().map(|n| ok(&format!("---\nname: {n}\n"))));
+        let replies: Vec<&[u8]> = replies.iter().map(Vec::as_slice).collect();
+        let (addr, _server) = converse(&replies).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let snap = c.fetch_snapshot().await.unwrap();
+        let mut got: Vec<&str> = snap.tubes.iter().map(|t| t.name.as_str()).collect();
+        let mut expected: Vec<&str> = names.iter().map(String::as_str).collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(got, expected);
+    }
+
+    /// Any refusal but a tube or key that went away still fails the snapshot,
+    /// and only once every reply is read: the next command gets its own.
+    #[tokio::test]
+    async fn a_refused_snapshot_leaves_the_connection_in_step() {
+        let (addr, _server) = converse(&[
+            b"OK 4\r\n---\n",
+            b"OK 12\r\n---\n- a\n- b\n",
+            b"UNKNOWN_COMMAND",
+            b"UNKNOWN_COMMAND",
+            b"INTERNAL_ERROR",
+            b"OK 12\r\n---\nname: b\n",
+            b"USING after",
+        ])
+        .await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let err = c.fetch_snapshot().await.unwrap_err();
+        assert!(matches!(err, Error::InternalError), "{err:?}");
+        assert_eq!(c.list_tube_used().await.unwrap(), "after");
+    }
+
+    /// `OK <bytes>` and the YAML, less the CRLF that `converse` adds.
+    fn ok(yaml: &str) -> Vec<u8> {
+        format!("OK {}\r\n{yaml}", yaml.len()).into_bytes()
+    }
+
+    /// A snapshot of a server with no tubes that gives `key_replies` to what
+    /// it's asked after `list-tubes`, and the commands that was.
+    async fn key_snapshot(key_replies: &[Vec<u8>]) -> (Snapshot, Vec<String>) {
+        let mut replies = vec![ok("---\n"), ok("---\n")];
+        replies.extend_from_slice(key_replies);
+        // And a command after the snapshot, which a reply left unread would
+        // have answered.
+        replies.push(b"USING after".to_vec());
+        let replies: Vec<&[u8]> = replies.iter().map(Vec::as_slice).collect();
+        let (addr, server) = converse(&replies).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let snap = c.fetch_snapshot().await.unwrap();
+        assert_eq!(c.list_tube_used().await.unwrap(), "after");
+        drop(c);
+        let mut sent = server.await.unwrap();
+        assert_eq!(sent.pop().as_deref(), Some("list-tube-used"));
+        (snap, sent.split_off(2))
+    }
+
+    /// The server lists its keys in a hash map's order, and one may lose its
+    /// settings before it's asked about.
+    #[tokio::test]
+    async fn a_snapshot_has_the_keys_with_settings_by_name() {
+        let (snap, sent) = key_snapshot(&[
+            ok("---\n- shopify\n- gone\n- 12345\n"),
+            ok("---\n- shopify\n"),
+            ok("---\nkey: \"12345\"\nlimit: 0\nlimit-set: true\ninterval: 0\ninterval-left: 0\nrunning: 1\nready: 7\n"),
+            b"NOT_FOUND".to_vec(),
+            ok("---\nkey: \"shopify\"\nlimit: 4\nlimit-set: true\ninterval: 0\ninterval-left: 0\nrunning: 1\nready: 2\n"),
+            ok("---\nkey: \"shopify\"\ninterval: 60000\ninterval-left: 59999\nready: 2\n"),
+        ])
+        .await;
+        assert_eq!(
+            sent,
+            ["list-cons", "list-rates", "stats-con 12345", "stats-con gone", "stats-con shopify", "stats-rate shopify"]
+        );
+        let cons: Vec<_> = snap.cons.iter().map(|c| (c.key.as_str(), c.limit, c.running, c.ready)).collect();
+        assert_eq!(cons, [("12345", 0, 1, 7), ("shopify", 4, 1, 2)]);
+        assert!(snap.cons[0].limit_set);
+        let rates: Vec<_> =
+            snap.rates.iter().map(|r| (r.key.as_str(), r.interval, r.interval_left, r.ready)).collect();
+        assert_eq!(rates, [("shopify", 60_000, 59_999, 2)]);
+        assert_eq!(snap.keys_omitted, 0);
+    }
+
+    /// tuber before 0.24.0 has no `rate:` keys, and beanstalkd neither kind.
+    /// The TUI watches both, so the snapshot only goes without them.
+    #[tokio::test]
+    async fn a_server_without_keys_still_gives_a_snapshot() {
+        let unknown = || b"UNKNOWN_COMMAND".to_vec();
+        let (snap, sent) = key_snapshot(&[unknown(), unknown()]).await;
+        assert!(snap.cons.is_empty() && snap.rates.is_empty());
+        assert_eq!(sent, ["list-cons", "list-rates"]);
+
+        let (snap, sent) =
+            key_snapshot(&[ok("---\n- shopify\n"), unknown(), ok("---\nkey: \"shopify\"\nlimit: 4\n")]).await;
+        assert_eq!((snap.cons.len(), snap.rates.len()), (1, 0));
+        assert_eq!(sent, ["list-cons", "list-rates", "stats-con shopify"]);
+
+        // Nor does one that lists a key and then won't say anything about it.
+        let (snap, _) =
+            key_snapshot(&[ok("---\n- shopify\n"), ok("---\n- shopify\n"), b"INTERNAL_ERROR".to_vec(), b"BAD_FORMAT".to_vec()]).await;
+        assert!(snap.cons.is_empty() && snap.rates.is_empty());
+    }
+
+    /// A server may hold 10,000 keys, and the TUI asks every second or so.
+    #[tokio::test]
+    async fn a_snapshot_asks_about_a_limited_number_of_keys() {
+        let list: String = (0..SNAPSHOT_KEYS + 5).map(|i| format!("- k{i:04}\n")).collect();
+        let mut replies = vec![ok(&format!("---\n{list}")), ok("---\n")];
+        replies.extend((0..SNAPSHOT_KEYS).map(|i| ok(&format!("---\nkey: \"k{i:04}\"\nlimit: 1\n"))));
+        let (snap, sent) = key_snapshot(&replies).await;
+        assert_eq!(snap.cons.len(), SNAPSHOT_KEYS);
+        assert_eq!(snap.keys_omitted, 5);
+        assert_eq!(sent.len(), 2 + SNAPSHOT_KEYS);
+    }
+
+    /// The key and group queries of tuber 0.22.0 to 0.24.0, with replies from
+    /// a 0.24.0 server.
+    #[tokio::test]
+    async fn the_key_and_group_queries_frame_and_parse() {
+        let replies = [
+            ok("---\nkey: \"user-9\"\nlimit: 1\nlimit-set: false\ninterval: 500\ninterval-left: 20\nrunning: 0\nready: 1\n"),
+            ok("---\n- 12345\n- shopify\n"),
+            ok("---\nkey: \"shopify\"\ninterval: 60000\ninterval-left: 59999\nready: 2\n"),
+            ok("---\n- shopify\n"),
+            ok("---\n- import\n"),
+            ok("---\ntube: \"covers\"\nkey: \"k1\"\nid: 5\nstate: deleted\ncooldown-left: 40\n"),
+            b"NOT_FOUND".to_vec(),
+        ];
+        let replies: Vec<&[u8]> = replies.iter().map(Vec::as_slice).collect();
+        let (addr, server) = converse(&replies).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+
+        let con = c.stats_con("user-9").await.unwrap();
+        assert_eq!((con.key.as_str(), con.limit, con.limit_set), ("user-9", 1, false));
+        assert_eq!((con.interval, con.interval_left, con.running, con.ready), (500, 20, 0, 1));
+        assert_eq!(c.list_cons().await.unwrap(), ["12345", "shopify"]);
+        let rate = c.stats_rate("shopify").await.unwrap();
+        assert_eq!((rate.key.as_str(), rate.interval, rate.interval_left, rate.ready), ("shopify", 60_000, 59_999, 2));
+        assert_eq!(c.list_rates().await.unwrap(), ["shopify"]);
+        assert_eq!(c.list_groups().await.unwrap(), ["import"]);
+        let idp = c.stats_idp("covers", "k1").await.unwrap();
+        assert_eq!((idp.tube.as_str(), idp.key.as_str(), idp.id), ("covers", "k1", 5));
+        assert_eq!((idp.state.as_str(), idp.cooldown_left), ("deleted", 40));
+        assert!(matches!(c.stats_idp("covers", "new").await, Err(Error::NotFound)));
+
+        drop(c);
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "stats-con user-9",
+                "list-cons",
+                "stats-rate shopify",
+                "list-rates",
+                "list-groups",
+                "stats-idp covers k1",
+                "stats-idp covers new",
+            ]
         );
     }
 
