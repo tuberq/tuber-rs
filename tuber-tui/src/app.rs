@@ -416,13 +416,15 @@ impl App {
             deletes: self.rate(cur.cmd_delete, prev.cmd_delete),
             timeouts: self.rate(cur.job_timeouts, prev.job_timeouts),
             disconnects: self.rate(cur.job_disconnects, prev.job_disconnects),
+            refused_memory: self.rate(cur.puts_refused_memory, prev.puts_refused_memory),
+            refused_storage: self.rate(cur.puts_refused_storage, prev.puts_refused_storage),
         }
     }
 }
 
 /// Server-wide counters as per-second rates over the last poll. Named rather
-/// than a tuple: five figures of one type are too easy to read in the wrong
-/// order.
+/// than a tuple: so many figures of one type are too easy to read in the
+/// wrong order.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ServerRates {
     pub puts: f64,
@@ -430,6 +432,9 @@ pub struct ServerRates {
     pub deletes: f64,
     pub timeouts: f64,
     pub disconnects: f64,
+    /// Jobs refused `OUT_OF_MEMORY` and `OUT_OF_STORAGE` (tuber 0.28.0).
+    pub refused_memory: f64,
+    pub refused_storage: f64,
 }
 
 /// Reasons a tube stays on screen even when empty tubes are hidden, beyond

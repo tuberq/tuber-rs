@@ -228,7 +228,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 
 ### Features
 
-- Live server stats: version, uptime, connections, memory and disk headroom, drain status, and a red `WAL FAILED` when persistence has stopped and puts are being refused
+- Live server stats: version, uptime, connections, memory and disk headroom, drain status, a red `WAL FAILED` when persistence has stopped and puts are being refused, and a red `REFUSING PUTS` when tuber has refused jobs for want of memory or disk since the poll before (tuber 0.28.0). Disk headroom is of what puts can use, as tuber's `/status` counts it: the limit less one WAL segment, which tuber keeps back for deletes
 - Per-tube job counts in fixed, colour-coded columns — ready, urgent, reserved, delayed, held, buried — beside a log-scaled bar sizing each tube against the busiest
 - Throughput rates: puts/s, reserves/s, deletes/s, and the two ways a reserved job goes back to the queue without its worker saying so: timeouts/s (its TTR ran out) and disconnects/s (its worker's connection closed; tuber 0.17.0-dev.4 and later). Puts, reserves and deletes count jobs, batched or not. A `reserve-batch` counted 1 however many jobs it handed over until tuber 0.18.0, which counts each, so reserves/s jumps on upgrading wherever workers batch
 - How long each tube's longest-waiting job has waited, in yellow while the tube is short of workers: it has had a job that could start, and no worker free to take it, so more workers would help (tuber 0.26.0)
@@ -246,7 +246,8 @@ runtimes, oldest ages and clients:
 ![tuber-tui with a tube selected](screenshots/tuber-tui-tube.png)
 
 Move onto the `server` footer row and the pane turns over to server-wide totals —
-memory, disk, WAL and TOAST headroom, recurring schedules, command counts, host.
+memory, disk, WAL and TOAST headroom, jobs refused for want of room (tuber
+0.28.0), recurring schedules, command counts, host.
 From tuber 0.18.0 a `batches` line under the command counts says how many
 `put-batch`, `reserve-batch` and `delete-batch` commands carried them, once a
 client has sent one.
@@ -375,8 +376,8 @@ than 16 characters is cut, with an ellipsis.
 
 Every server is polled all the time, not only the one on screen, so switching
 shows its rates at once. A server off screen is dimmed while it is healthy, and
-coloured when it is not: red when it has no connection or its WAL has failed,
-yellow when it is draining or its memory or disk is past the top bar's warning
+coloured when it is not: red when it has no connection, its WAL has failed, or
+it is refusing jobs for want of room, yellow when it is draining or its memory or disk is past the top bar's warning
 level. Each server keeps its own cursor; the sort and the empty-tube toggle are
 shared. A prompt stays with the server it was opened on, so the switching keys
 do nothing while one is open, and a command's result that arrives after you
