@@ -364,7 +364,7 @@ or `TUBER_NAME` on the server), and the line under the title gives the address
 of the one on screen:
 
 ```
- tuber-tui v0.26.0  1 booko │ 2 gr │ 3 c2a2-tuber │ 4 hetz01:11332
+ tuber-tui v0.27.0  1 booko │ 2 gr │ 3 c2a2-tuber │ 4 hetz01:11332
  tuber 0.19.0 — misc01:11300 | up 17h 2m | conns: 155 ...
 ```
 
@@ -389,7 +389,7 @@ version.
 
 ```
 +------------------------------------------------------------------------+
-| tuber-tui v0.26.0 - hetz01:11300                                       |
+| tuber-tui v0.27.0 - hetz01:11300                                       |
 | tuber 0.13.0 - gr | up 41m | conns: 105 (producers:68 workers:35 ...)   |
 | Mem: 77.7% (875.4MB / 1.1GB) | TOAST: 75% live | Disk: 57.1% (1.1/2.0G)|
 +------------------------------------------------------------------------+
