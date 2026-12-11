@@ -80,10 +80,10 @@ const COUNT_WIDTH: usize = 6;
 /// against, so the columns after it do not shift once one arrives.
 const TOTAL_WIDTH: usize = 7;
 const TREND_WIDTH: usize = 2;
-/// Width of the trailing ewma column: a separating space and `format_duration`'s
-/// six. It used to be nine, holding `(  2.4s)` — the brackets were standing in
+/// Width of the trailing time column: a separating space and the six of
+/// `format_duration` and `format_age`. It used to be nine, holding `(  2.4s)` — the brackets were standing in
 /// for the column label it did not have.
-const EWMA_WIDTH: usize = 7;
+const TIME_WIDTH: usize = 7;
 /// Bounds on the size bar. The cap is deliberately well short of the terminal
 /// width: the counts carry the precision, so the bar only has to say roughly how
 /// big and roughly what mix, and twenty cells over six decades of jobs says that
@@ -259,7 +259,7 @@ pub fn render(frame: &mut Frame, app: &App) {
             None => Vec::new(),
         },
         Some(Selection::Tube(_)) => match app.selected_tube() {
-            Some(tube) => tube_detail_lines(tube),
+            Some(tube) => tube_detail_lines(tube, app.short_of_workers(tube)),
             None => Vec::new(),
         },
         None => Vec::new(),
@@ -848,7 +848,7 @@ fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeSta
     let columns = active_columns();
     // Space for the pause badge is reserved only when something is actually
     // paused, so the common case keeps its full bar width.
-    let (name_width, bar_width, show_ewma) = row_widths(
+    let (name_width, bar_width, show_time) = row_widths(
         inner.width as usize,
         metrics.max_name_len,
         column_block_width(&columns),
@@ -893,18 +893,10 @@ fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeSta
             spans.extend(size_bar_spans(&counts, total, max_total, bar_width));
         }
 
-        // The tube's overall processing ewma — the combined figure, not the
-        // bimodal pair, which the detail pane splits out. Rendered even when
-        // absent so the column holds its place, as the counts do.
-        if show_ewma {
-            let text = match total > 0 && tube.processing_time_ewma > 0.0 {
-                true => format_duration(tube.processing_time_ewma),
-                false => "\u{00b7}".to_string(),
-            };
-            spans.push(Span::styled(
-                format!("{:>width$}", text, width = EWMA_WIDTH),
-                Style::default().fg(Color::DarkGray),
-            ));
+        // Rendered even when absent so the column holds its place, as the
+        // counts do.
+        if show_time {
+            spans.push(time_span(tube, app.short_of_workers(tube)));
         }
 
         if let Some(badge) = pause_badge(tube) {
@@ -952,9 +944,13 @@ fn render_tube_chart(frame: &mut Frame, app: &App, area: Rect, tubes: &[&TubeSta
             Style::default().fg(Color::DarkGray),
         ));
     }
-    if show_ewma {
+    if show_time {
+        let label = match tubes.iter().any(|t| longest_wait(t).is_some()) {
+            true => "wait",
+            false => "ewma",
+        };
         header.push(Span::styled(
-            format!("{:>width$}", "ewma", width = EWMA_WIDTH),
+            format!("{:>width$}", label, width = TIME_WIDTH),
             Style::default().fg(Color::DarkGray),
         ));
     }
@@ -1056,7 +1052,7 @@ fn render_totals_footer(
 }
 
 /// Divide a row's width between the parts that can give way, returning
-/// `(name_width, bar_width, show_ewma)`.
+/// `(name_width, bar_width, show_time)`.
 ///
 /// The total and the count columns are never traded away: they are the only
 /// numbers on the row that appear nowhere else on the screen, and clipping them
@@ -1086,14 +1082,14 @@ fn row_widths(
     if bar_width > 0 {
         spare -= GAP + bar_width;
     }
-    let show_ewma = spare >= EWMA_WIDTH;
-    if show_ewma {
-        spare -= EWMA_WIDTH;
+    let show_time = spare >= TIME_WIDTH;
+    if show_time {
+        spare -= TIME_WIDTH;
     }
     if bar_width > 0 {
         bar_width = (bar_width + spare).min(BAR_MAX);
     }
-    (name_width, bar_width, show_ewma)
+    (name_width, bar_width, show_time)
 }
 
 /// The state columns, which is all of them, always.
@@ -1312,6 +1308,39 @@ fn size_bar_spans(
     spans
 }
 
+/// How many seconds the tube's longest-waiting ready job has been ready. `None`
+/// from a server before tuber 0.25.0, or beanstalkd, whose
+/// `oldest_ready_age` isn't it: that's the age of the job next out, and an
+/// urgent one put a moment ago hides all those behind it.
+fn longest_wait(tube: &TubeStats) -> Option<u64> {
+    tube.number("longest_time_ready").map(|secs| secs as u64)
+}
+
+/// The time at the end of a tube's row: how long its longest-waiting job has
+/// waited, in yellow when the tube is short of workers. From a server that
+/// doesn't say, the tube's overall processing ewma, not the bimodal pair, which
+/// the detail pane splits out.
+fn time_span(tube: &TubeStats, short: bool) -> Span<'static> {
+    let time = match longest_wait(tube) {
+        Some(secs) => (tube.current_jobs_ready > 0).then(|| format_age(secs)),
+        None => (tube.current_total() > 0 && tube.processing_time_ewma > 0.0)
+            .then(|| format_duration(tube.processing_time_ewma)),
+    };
+    let style = match short && time.is_some() {
+        true => Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        false => Style::default().fg(Color::DarkGray),
+    };
+    Span::styled(format!("{:>width$}", time.as_deref().unwrap_or("\u{00b7}"), width = TIME_WIDTH), style)
+}
+
+/// A share of 1 as a percentage: `69%`, but `0.5%` and not `0%` or `1%`.
+fn format_share(share: f64) -> String {
+    match share * 100.0 {
+        pct @ 1.0..=99.0 => format!("{pct:.0}%"),
+        pct => format!("{pct:.1}%"),
+    }
+}
+
 /// `PAUSED 12m` for a tube whose pause has not yet elapsed.
 fn pause_badge(tube: &TubeStats) -> Option<Span<'static>> {
     if !tube.is_paused() {
@@ -1503,8 +1532,22 @@ fn requeued_spans(counts: [(u64, f64, &str); 2]) -> Vec<Span<'static>> {
 /// had room for six columns and nothing else, which left 19 of `TubeStats`'
 /// fields — the oldest job ages, the bury rate, the min/max processing times,
 /// the watcher counts — parsed on every poll and never displayed.
-fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
+///
+/// `short` is whether it's short of workers. The times are tuber 0.25.0's, or
+/// from an older server, the ones those replaced.
+fn tube_detail_lines(tube: &TubeStats, short: bool) -> Vec<DetailLine> {
     let mut lines = Vec::new();
+    let has_times = tube.number("time_reserved_samples").is_some();
+    // `p50 · p95` of one of 0.25.0's times, if any job has been timed.
+    let percentiles = |time: &str| -> Vec<Vec<Span<'static>>> {
+        if tube.number(&format!("{time}_samples")).unwrap_or(0.0) == 0.0 {
+            return Vec::new();
+        }
+        ["p50", "p95"]
+            .into_iter()
+            .filter_map(|p| Some(pair(format_duration(tube.number(&format!("{time}_{p}"))?), p)))
+            .collect()
+    };
     let counts = tube_counts(tube);
 
     // Jobs held, by state, in the same colours and order as the chart's columns
@@ -1532,8 +1575,9 @@ fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
         },
     });
 
-    // Processing time. The bimodal pair is tuber's distinctive signal, so it
-    // leads.
+    // Run time. The kinds of job in the tube lead, if there's more than one,
+    // as then the percentiles alone mislead. An older server has only the
+    // bimodal pair.
     //
     // The threshold splitting fast from slow is deliberately not repeated here.
     // It is server configuration — the same value for every tube and every poll
@@ -1542,16 +1586,26 @@ fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
     // of inequalities, one of which happens to be true. It belongs with the rest
     // of the server's settings.
     let mut timing: Vec<Vec<Span<'static>>> = Vec::new();
-    if tube.processing_time_samples_fast > 0 {
-        timing.push(pair(format_duration(tube.processing_time_ewma_fast), "fast"));
-    }
-    if tube.processing_time_samples_slow > 0 {
-        timing.push(pair(format_duration(tube.processing_time_ewma_slow), "slow"));
-    }
-    if tube.processing_time_p50 > 0.0 {
-        timing.push(pair(format_duration(tube.processing_time_p50), "p50"));
-        timing.push(pair(format_duration(tube.processing_time_p95), "p95"));
-        timing.push(pair(format_duration(tube.processing_time_p99), "p99"));
+    if has_times {
+        let groups = tube.run_time_groups();
+        if groups.len() > 1 {
+            for (median, share) in groups {
+                timing.push(pair(format_duration(median), &format!("for {}", format_share(share))));
+            }
+        }
+        timing.extend(percentiles("time_reserved"));
+    } else {
+        if tube.processing_time_samples_fast > 0 {
+            timing.push(pair(format_duration(tube.processing_time_ewma_fast), "fast"));
+        }
+        if tube.processing_time_samples_slow > 0 {
+            timing.push(pair(format_duration(tube.processing_time_ewma_slow), "slow"));
+        }
+        if tube.processing_time_p50 > 0.0 {
+            timing.push(pair(format_duration(tube.processing_time_p50), "p50"));
+            timing.push(pair(format_duration(tube.processing_time_p95), "p95"));
+            timing.push(pair(format_duration(tube.processing_time_p99), "p99"));
+        }
     }
     if !timing.is_empty() {
         lines.push(DetailLine { label: "runtime", spans: joined(timing) });
@@ -1561,7 +1615,8 @@ fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
     // state, which the jobs line already said, so those are dropped.
     let ages = joined(
         [
-            ("ready", tube.oldest_ready_age),
+            ("ready", longest_wait(tube).unwrap_or(tube.oldest_ready_age)),
+            ("reserved", tube.number("longest_time_reserved").unwrap_or(0.0) as u64),
             ("delayed", tube.oldest_delayed_age),
             ("buried", tube.oldest_buried_age),
         ]
@@ -1601,12 +1656,19 @@ fn tube_detail_lines(tube: &TubeStats) -> Vec<DetailLine> {
         lines.push(DetailLine { label: "dedups", spans: dedups });
     }
 
-    // Waiting time and the spread behind the averages above.
-    let mut queue: Vec<Vec<Span<'static>>> = Vec::new();
-    if tube.queue_time_ewma > 0.0 {
+    // How long jobs wait for a worker; from an older server, their age when
+    // they get one, and the spread behind the averages above.
+    let mut queue = percentiles("time_ready");
+    if short {
+        queue.push(vec![Span::styled(
+            "short of workers",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )]);
+    }
+    if !has_times && tube.queue_time_ewma > 0.0 {
         queue.push(pair(format_duration(tube.queue_time_ewma), "in queue"));
     }
-    if tube.processing_time_samples > 0 {
+    if !has_times && tube.processing_time_samples > 0 {
         queue.push(pair(
             format!(
                 "{}\u{2013}{}",
@@ -1897,7 +1959,11 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
     lines.push(DetailLine {
         label: "tuning",
         spans: joined(vec![
-            pair(format_duration(server.processing_time_fast_threshold), "fast/slow split"),
+            // Nothing here is split by it once the server has groups.
+            match snap.tubes.iter().any(|t| t.number("time_reserved_samples").is_some()) {
+                true => Vec::new(),
+                false => pair(format_duration(server.processing_time_fast_threshold), "fast/slow split"),
+            },
             pair(format_number(server.total_jobs), "jobs ever"),
             if server.tcp_keepalive > 0 {
                 pair(format_secs(server.tcp_keepalive), "keepalive")
@@ -2140,10 +2206,10 @@ fn queue_change_indicator(prev_total: u64, curr_total: u64) -> (&'static str, Co
 
 /// A duration at the scale it reads best: `82ms`, `2.4s`, `13.0m`, `1.5h`.
 ///
-/// Unpadded. Nine of its ten callers are running text in the detail pane, and
-/// the tenth — the chart's ewma column — right-aligns it to `EWMA_WIDTH` along
-/// with the placeholder that stands in for it, so the column's width is stated
-/// once, where the column is built.
+/// Unpadded. All but one of its callers are running text in the detail pane,
+/// and the other — the chart's time column — right-aligns it to `TIME_WIDTH`
+/// along with the placeholder that stands in for it, so the column's width is
+/// stated once, where the column is built.
 fn format_duration(seconds: f64) -> String {
     if seconds < 1.0 {
         format!("{:.0}ms", seconds * 1000.0)
@@ -2691,6 +2757,95 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with(" covers \u{2500}")), "no heading:\n{pane}");
     }
 
+    /// `rich_tube` as a tuber 0.26.0 reports it, with `extra` fields.
+    fn timed_tube(extra: &str) -> TubeStats {
+        TubeStats::from_yaml(&format!(
+            "name: covers\ncurrent-jobs-ready: 1600000\noldest-ready-age: 3\n\
+             longest-time-ready: 252\nlongest-time-reserved: 12\noldest-buried-age: 183600\n\
+             processing-time-ewma-fast: 0.079\nprocessing-time-samples-fast: 900000\n\
+             processing-time-p50: 0.100\nprocessing-time-samples: 1200000\nqueue-time-ewma: 2502.0\n\
+             time-ready-p50: 1.2\ntime-ready-p95: 241.0\ntime-ready-samples: 1200000\n\
+             time-reserved-p50: 0.04\ntime-reserved-p95: 6.1\ntime-reserved-samples: 1200000\n\
+             {extra}"
+        ))
+    }
+
+    /// tuber 0.25.0's times take the place of those they replace.
+    #[test]
+    fn the_pane_shows_the_newer_times_when_the_server_has_them() {
+        let pane = |extra: &str| {
+            let app = app_with_selection(vec![timed_tube(extra)], "covers");
+            let lines = draw_frame(&app, 80, 24);
+            ["runtime", "oldest", "waiting"].map(|label| detail_line(&lines, label).unwrap_or_default())
+        };
+        let groups = "time-reserved-groups: {0.035: 0.689, 5.82: 0.306, 61: 0.005}\n";
+        assert_eq!(
+            pane(groups),
+            [
+                "35ms for 69% \u{00b7} 5.8s for 31% \u{00b7} 61.0s for 0.5% \u{00b7} 40ms p50 \u{00b7} 6.1s p95",
+                "4m12s ready \u{00b7} 12s reserved \u{00b7} 2d3h buried",
+                "1.2s p50 \u{00b7} 241.0s p95",
+            ]
+        );
+        // One group is all the jobs, which the p50 says better.
+        assert_eq!(pane("time-reserved-groups: {0.035: 1.0}\n")[0], "40ms p50 \u{00b7} 6.1s p95");
+        // Nothing timed yet: no zeros.
+        let none = "time-reserved-samples: 0\ntime-ready-samples: 0\ntime-reserved-groups: {}\n";
+        let [runtime, _, waiting] = pane(none);
+        assert_eq!((runtime.as_str(), waiting.as_str()), ("", ""));
+    }
+
+    /// Yellow, and in words in the pane: the row has no room to say it.
+    #[test]
+    fn a_tube_short_of_workers_is_flagged() {
+        let poll = |seconds: &str| timed_tube(&format!("time-short-of-workers: {seconds}\n"));
+        let mut app = app_with_selection(vec![poll("5.000")], "covers");
+        let look = |app: &App| {
+            let lines = draw_chart(app, 100, 15);
+            let header = &lines[HEADER_LINE];
+            assert!(header.contains("wait") && !header.contains("ewma"), "{header:?}");
+            let row = lines.iter().position(|l| l.contains("covers")).unwrap();
+            let end = lines[row].chars().count();
+            assert!(lines[row].ends_with(" 4m12s"), "{:?}", lines[row]);
+            assert_eq!(end, header.chars().count(), "wait isn't flush with its header");
+            let yellow = draw_chart_buffer(app, 100, 15)[(end as u16 - 1, row as u16)].fg == Color::Yellow;
+            let said = detail_line(&draw_frame(app, 100, 24), "waiting").unwrap().contains("short of workers");
+            assert_eq!(yellow, said);
+            yellow
+        };
+        assert!(!look(&app));
+        let mut next = |seconds: &str| {
+            let server = app.server().current.as_ref().unwrap().server.clone();
+            app.update(0, Snapshot::new(server, vec![poll(seconds)]));
+            look(&app)
+        };
+        assert!(next("6.000"));
+        assert!(!next("6.000"));
+
+        // With nothing waiting there's no time to colour.
+        let idle = TubeStats::from_yaml("name: q\ncurrent-jobs-reserved: 1\nlongest-time-ready: 0\n");
+        assert_eq!(time_span(&idle, true).content.trim(), "\u{00b7}");
+        assert_eq!(time_span(&idle, true).style.fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn the_fast_slow_split_goes_once_nothing_is_split_by_it() {
+        for (tube, expected) in [(rich_tube(), true), (timed_tube(""), false)] {
+            let mut app = sample_app(vec![tube]);
+            app.server_mut().selected = Some(Selection::Server);
+            let tuning = detail_line(&draw_frame(&app, 100, 34), "tuning").unwrap();
+            assert_eq!(tuning.contains("fast/slow split"), expected, "{tuning:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_share_is_not_rounded_away() {
+        assert_eq!(format_share(0.689), "69%");
+        assert_eq!(format_share(0.005), "0.5%");
+        assert_eq!(format_share(0.995), "99.5%");
+        assert_eq!(format_share(1.0), "100.0%");
+    }
+
     /// beanstalkd reports none of the percentiles, ages or rates that tuber
     /// does, so most of the pane has no data to show. Those lines must be
     /// dropped rather than rendered as a row of dashes.
@@ -2977,7 +3132,7 @@ mod tests {
             80,
         )
             .into_iter()
-            .chain(tube_detail_lines(&tube))
+            .chain(tube_detail_lines(&tube, false))
             .map(|l| l.label)
             .collect();
         for label in labels {
@@ -3160,7 +3315,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no dedups line:\n{}", lines.join("\n")));
         assert_eq!(dedups, "9 ready \u{00b7} 70 buried");
 
-        let red = tube_detail_lines(&app.selected_tube().unwrap().clone())
+        let red = tube_detail_lines(&app.selected_tube().unwrap().clone(), false)
             .into_iter()
             .find(|l| l.label == "dedups")
             .unwrap()
@@ -3457,8 +3612,8 @@ mod tests {
         assert_eq!(top_bar_lines(&busy_server_app()).len(), 2);
     }
 
-    /// The trailing duration is the tube's overall processing ewma, and it now
-    /// says so. It was the one unlabelled number in the table — brackets were
+    /// From a server before 0.25.0 the trailing duration is the tube's overall
+    /// processing ewma, and it now says so. It was the one unlabelled number in the table — brackets were
     /// standing in for a column heading.
     #[test]
     fn the_ewma_column_is_labelled_and_aligned() {

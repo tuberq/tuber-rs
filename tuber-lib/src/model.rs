@@ -1,5 +1,87 @@
-use crate::parse::{get_bool, get_f64, get_str, get_u64, parse_yaml_map};
+use crate::parse::{get_bool, get_str, get_u64, parse_yaml_map, Fields};
+use std::collections::BTreeMap;
 use std::time::Instant;
+
+/// A stat that these structs have no field for, so that those of a newer
+/// server aren't lost. Each struct's `other` has them, by their names in JSON:
+/// `time_ready_p95`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(untagged))]
+pub enum StatValue {
+    Bool(bool),
+    Int(u64),
+    Float(f64),
+    Text(String),
+    /// `{0.001: 2, 0.005: 9}`: numbers, each with a number of seconds, in the
+    /// order sent.
+    Map(#[cfg_attr(feature = "serde", serde(with = "pairs"))] Vec<(String, StatValue)>),
+}
+
+impl StatValue {
+    pub(crate) fn parse(value: &str) -> Self {
+        // Quoted, so it's text, whatever it looks like.
+        if let Some(text) = value.strip_prefix('"') {
+            return Self::Text(text.strip_suffix('"').unwrap_or(text).to_string());
+        }
+        if let Some(map) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+            let pairs = map.split(", ").filter_map(|pair| pair.split_once(": "));
+            return Self::Map(pairs.map(|(k, v)| (k.to_string(), Self::parse(v))).collect());
+        }
+        if let Ok(value) = value.parse() {
+            return Self::Bool(value);
+        }
+        if let Ok(value) = value.parse() {
+            return Self::Int(value);
+        }
+        // Not just anything that parses as one: `inf` isn't JSON, and a hex
+        // id may be all digits but for an `e`.
+        match value.parse() {
+            Ok(number) if value.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-') => Self::Float(number),
+            _ => Self::Text(value.to_string()),
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Int(n) => Some(*n as f64),
+            Self::Float(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+
+/// A [`StatValue::Map`] as a map, with its order kept.
+#[cfg(feature = "serde")]
+mod pairs {
+    use super::StatValue;
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use serde::ser::Serializer;
+
+    pub fn serialize<S: Serializer>(pairs: &[(String, StatValue)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(pairs.iter().map(|(k, v)| (k, v)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(String, StatValue)>, D::Error> {
+        struct Pairs;
+        impl<'de> Visitor<'de> for Pairs {
+            type Value = Vec<(String, StatValue)>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(pair) = map.next_entry()? {
+                    pairs.push(pair);
+                }
+                Ok(pairs)
+            }
+        }
+        d.deserialize_map(Pairs)
+    }
+}
 
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -112,6 +194,9 @@ pub struct ServerStats {
     pub os: String,
     pub platform: String,
     pub processing_time_fast_threshold: f64,
+    /// Everything else the server sent. See [`StatValue`].
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub other: BTreeMap<String, StatValue>,
 }
 
 impl ServerStats {
@@ -124,68 +209,69 @@ impl ServerStats {
     }
 
     pub fn from_yaml(yaml: &str) -> Self {
-        let m = parse_yaml_map(yaml);
+        let mut m = Fields::parse(yaml);
         Self {
-            version: get_str(&m, "version"),
-            uptime: get_u64(&m, "uptime"),
-            current_connections: get_u64(&m, "current-connections"),
-            current_producers: get_u64(&m, "current-producers"),
-            current_workers: get_u64(&m, "current-workers"),
-            current_waiting: get_u64(&m, "current-waiting"),
-            current_jobs_urgent: get_u64(&m, "current-jobs-urgent"),
-            current_jobs_ready: get_u64(&m, "current-jobs-ready"),
-            current_jobs_reserved: get_u64(&m, "current-jobs-reserved"),
-            current_jobs_delayed: get_u64(&m, "current-jobs-delayed"),
-            current_jobs_held: get_u64(&m, "current-jobs-held"),
-            current_jobs_buried: get_u64(&m, "current-jobs-buried"),
-            cmd_put: get_u64(&m, "cmd-put"),
-            cmd_reserve: get_u64(&m, "cmd-reserve"),
-            cmd_reserve_with_timeout: get_u64(&m, "cmd-reserve-with-timeout"),
-            cmd_delete: get_u64(&m, "cmd-delete"),
-            cmd_put_batch: get_u64(&m, "cmd-put-batch"),
-            cmd_reserve_batch: get_u64(&m, "cmd-reserve-batch"),
-            cmd_delete_batch: get_u64(&m, "cmd-delete-batch"),
-            job_timeouts: get_u64(&m, "job-timeouts"),
-            job_disconnects: get_u64(&m, "job-disconnects"),
-            total_jobs: get_u64(&m, "total-jobs"),
-            rusage_utime: get_f64(&m, "rusage-utime"),
-            rusage_stime: get_f64(&m, "rusage-stime"),
-            rusage_maxrss: get_u64(&m, "rusage-maxrss"),
-            draining: get_bool(&m, "draining"),
-            max_job_size: get_u64(&m, "max-job-size"),
-            current_jobs_size: get_u64(&m, "current-jobs-size"),
-            max_jobs_size: get_u64(&m, "max-jobs-size"),
-            max_put_batch: get_u64(&m, "max-put-batch"),
-            max_put_batch_bytes: get_u64(&m, "max-put-batch-bytes"),
-            max_reserve_batch: get_u64(&m, "max-reserve-batch"),
-            max_delete_batch: get_u64(&m, "max-delete-batch"),
-            current_schedules: get_u64(&m, "current-schedules"),
-            current_schedules_size: get_u64(&m, "current-schedules-size"),
-            tcp_keepalive: get_u64(&m, "tcp-keepalive"),
-            binlog_enabled: get_bool(&m, "binlog-enabled"),
-            binlog_failed: get_bool(&m, "binlog-failed"),
-            binlog_total_bytes: get_u64(&m, "binlog-total-bytes"),
-            binlog_file_count: get_u64(&m, "binlog-file-count"),
-            binlog_current_index: get_u64(&m, "binlog-current-index"),
-            binlog_oldest_index: get_u64(&m, "binlog-oldest-index"),
-            toast_total_bytes: get_u64(&m, "toast-total-bytes"),
-            toast_live_bytes: get_u64(&m, "toast-live-bytes"),
-            toast_segments: get_u64(&m, "toast-segments"),
-            max_storage_bytes: get_u64(&m, "max-storage-bytes"),
-            toast_compactions_total: get_u64(&m, "toast-compactions-total"),
-            toast_bodies_migrated_total: get_u64(&m, "toast-bodies-migrated-total"),
-            toast_bodies_dropped_corrupted: get_u64(&m, "toast-bodies-dropped-corrupted"),
-            recovered_missing_bodies: get_u64(&m, "recovered-missing-bodies"),
-            reclaimed_orphan_bodies: get_u64(&m, "reclaimed-orphan-bodies"),
-            reclaimed_stranded_bodies: get_u64(&m, "reclaimed-stranded-bodies"),
-            name: get_str(&m, "name"),
-            hostname: get_str(&m, "hostname"),
-            os: get_str(&m, "os"),
-            platform: get_str(&m, "platform"),
+            version: m.str("version"),
+            uptime: m.u64("uptime"),
+            current_connections: m.u64("current-connections"),
+            current_producers: m.u64("current-producers"),
+            current_workers: m.u64("current-workers"),
+            current_waiting: m.u64("current-waiting"),
+            current_jobs_urgent: m.u64("current-jobs-urgent"),
+            current_jobs_ready: m.u64("current-jobs-ready"),
+            current_jobs_reserved: m.u64("current-jobs-reserved"),
+            current_jobs_delayed: m.u64("current-jobs-delayed"),
+            current_jobs_held: m.u64("current-jobs-held"),
+            current_jobs_buried: m.u64("current-jobs-buried"),
+            cmd_put: m.u64("cmd-put"),
+            cmd_reserve: m.u64("cmd-reserve"),
+            cmd_reserve_with_timeout: m.u64("cmd-reserve-with-timeout"),
+            cmd_delete: m.u64("cmd-delete"),
+            cmd_put_batch: m.u64("cmd-put-batch"),
+            cmd_reserve_batch: m.u64("cmd-reserve-batch"),
+            cmd_delete_batch: m.u64("cmd-delete-batch"),
+            job_timeouts: m.u64("job-timeouts"),
+            job_disconnects: m.u64("job-disconnects"),
+            total_jobs: m.u64("total-jobs"),
+            rusage_utime: m.f64("rusage-utime"),
+            rusage_stime: m.f64("rusage-stime"),
+            rusage_maxrss: m.u64("rusage-maxrss"),
+            draining: m.bool("draining"),
+            max_job_size: m.u64("max-job-size"),
+            current_jobs_size: m.u64("current-jobs-size"),
+            max_jobs_size: m.u64("max-jobs-size"),
+            max_put_batch: m.u64("max-put-batch"),
+            max_put_batch_bytes: m.u64("max-put-batch-bytes"),
+            max_reserve_batch: m.u64("max-reserve-batch"),
+            max_delete_batch: m.u64("max-delete-batch"),
+            current_schedules: m.u64("current-schedules"),
+            current_schedules_size: m.u64("current-schedules-size"),
+            tcp_keepalive: m.u64("tcp-keepalive"),
+            binlog_enabled: m.bool("binlog-enabled"),
+            binlog_failed: m.bool("binlog-failed"),
+            binlog_total_bytes: m.u64("binlog-total-bytes"),
+            binlog_file_count: m.u64("binlog-file-count"),
+            binlog_current_index: m.u64("binlog-current-index"),
+            binlog_oldest_index: m.u64("binlog-oldest-index"),
+            toast_total_bytes: m.u64("toast-total-bytes"),
+            toast_live_bytes: m.u64("toast-live-bytes"),
+            toast_segments: m.u64("toast-segments"),
+            max_storage_bytes: m.u64("max-storage-bytes"),
+            toast_compactions_total: m.u64("toast-compactions-total"),
+            toast_bodies_migrated_total: m.u64("toast-bodies-migrated-total"),
+            toast_bodies_dropped_corrupted: m.u64("toast-bodies-dropped-corrupted"),
+            recovered_missing_bodies: m.u64("recovered-missing-bodies"),
+            reclaimed_orphan_bodies: m.u64("reclaimed-orphan-bodies"),
+            reclaimed_stranded_bodies: m.u64("reclaimed-stranded-bodies"),
+            name: m.str("name"),
+            hostname: m.str("hostname"),
+            os: m.str("os"),
+            platform: m.str("platform"),
             processing_time_fast_threshold: {
-                let v = get_f64(&m, "processing-time-fast-threshold");
+                let v = m.f64("processing-time-fast-threshold");
                 if v > 0.0 { v } else { 0.1 }
             },
+            other: m.rest(),
         }
     }
 }
@@ -251,6 +337,9 @@ pub struct TubeStats {
     pub total_idp_dedups_buried: u64,
     /// Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job deleted).
     pub total_idp_dedups_deleted: u64,
+    /// Everything else the server sent. See [`StatValue`].
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub other: BTreeMap<String, StatValue>,
 }
 
 impl TubeStats {
@@ -262,59 +351,76 @@ impl TubeStats {
             + self.current_jobs_buried
     }
 
+    /// One of the numbers in [`other`](Self::other), such as
+    /// `longest_time_ready`. `None` from a server that doesn't send it.
+    pub fn number(&self, name: &str) -> Option<f64> {
+        self.other.get(name)?.as_f64()
+    }
+
+    /// The groups the tube's recent run times fall into, such as quick jobs
+    /// and slow ones: the median of each, in seconds, and its share of the
+    /// jobs (tuber 0.25.0).
+    pub fn run_time_groups(&self) -> Vec<(f64, f64)> {
+        let Some(StatValue::Map(groups)) = self.other.get("time_reserved_groups") else {
+            return Vec::new();
+        };
+        groups.iter().filter_map(|(median, share)| Some((median.parse().ok()?, share.as_f64()?))).collect()
+    }
+
     /// True when the tube is paused and the pause has not yet elapsed.
     pub fn is_paused(&self) -> bool {
         self.pause_time_left > 0
     }
 
     pub fn from_yaml(yaml: &str) -> Self {
-        let m = parse_yaml_map(yaml);
+        let mut m = Fields::parse(yaml);
         Self {
-            name: get_str(&m, "name"),
-            current_jobs_urgent: get_u64(&m, "current-jobs-urgent"),
-            current_jobs_ready: get_u64(&m, "current-jobs-ready"),
-            current_jobs_reserved: get_u64(&m, "current-jobs-reserved"),
-            current_jobs_delayed: get_u64(&m, "current-jobs-delayed"),
-            current_jobs_held: get_u64(&m, "current-jobs-held"),
-            current_jobs_buried: get_u64(&m, "current-jobs-buried"),
-            total_jobs: get_u64(&m, "total-jobs"),
-            current_using: get_u64(&m, "current-using"),
-            current_watching: get_u64(&m, "current-watching"),
-            current_waiting: get_u64(&m, "current-waiting"),
-            total_reserves: get_u64(&m, "total-reserves"),
-            total_timeouts: get_u64(&m, "total-timeouts"),
-            total_disconnects: get_u64(&m, "total-disconnects"),
-            total_buries: get_u64(&m, "total-buries"),
-            oldest_ready_id: get_u64(&m, "oldest-ready-id"),
-            oldest_ready_age: get_u64(&m, "oldest-ready-age"),
-            oldest_delayed_age: get_u64(&m, "oldest-delayed-age"),
-            oldest_buried_age: get_u64(&m, "oldest-buried-age"),
-            cmd_pause_tube: get_u64(&m, "cmd-pause-tube"),
-            pause: get_u64(&m, "pause"),
-            pause_time_left: get_u64(&m, "pause-time-left"),
-            bury_rate: get_f64(&m, "bury-rate"),
-            processing_time_ewma: get_f64(&m, "processing-time-ewma"),
-            processing_time_min: get_f64(&m, "processing-time-min"),
-            processing_time_max: get_f64(&m, "processing-time-max"),
-            processing_time_samples: get_u64(&m, "processing-time-samples"),
-            processing_time_fast_threshold: get_f64(&m, "processing-time-fast-threshold"),
-            processing_time_ewma_fast: get_f64(&m, "processing-time-ewma-fast"),
-            processing_time_samples_fast: get_u64(&m, "processing-time-samples-fast"),
-            processing_time_ewma_slow: get_f64(&m, "processing-time-ewma-slow"),
-            processing_time_samples_slow: get_u64(&m, "processing-time-samples-slow"),
-            processing_time_p50: get_f64(&m, "processing-time-p50"),
-            processing_time_p95: get_f64(&m, "processing-time-p95"),
-            processing_time_p99: get_f64(&m, "processing-time-p99"),
-            queue_time_ewma: get_f64(&m, "queue-time-ewma"),
-            queue_time_min: get_f64(&m, "queue-time-min"),
-            queue_time_max: get_f64(&m, "queue-time-max"),
-            queue_time_samples: get_u64(&m, "queue-time-samples"),
-            cmd_delete: get_u64(&m, "cmd-delete"),
-            total_idp_dedups_ready: get_u64(&m, "total-idp-dedups-ready"),
-            total_idp_dedups_reserved: get_u64(&m, "total-idp-dedups-reserved"),
-            total_idp_dedups_delayed: get_u64(&m, "total-idp-dedups-delayed"),
-            total_idp_dedups_buried: get_u64(&m, "total-idp-dedups-buried"),
-            total_idp_dedups_deleted: get_u64(&m, "total-idp-dedups-deleted"),
+            name: m.str("name"),
+            current_jobs_urgent: m.u64("current-jobs-urgent"),
+            current_jobs_ready: m.u64("current-jobs-ready"),
+            current_jobs_reserved: m.u64("current-jobs-reserved"),
+            current_jobs_delayed: m.u64("current-jobs-delayed"),
+            current_jobs_held: m.u64("current-jobs-held"),
+            current_jobs_buried: m.u64("current-jobs-buried"),
+            total_jobs: m.u64("total-jobs"),
+            current_using: m.u64("current-using"),
+            current_watching: m.u64("current-watching"),
+            current_waiting: m.u64("current-waiting"),
+            total_reserves: m.u64("total-reserves"),
+            total_timeouts: m.u64("total-timeouts"),
+            total_disconnects: m.u64("total-disconnects"),
+            total_buries: m.u64("total-buries"),
+            oldest_ready_id: m.u64("oldest-ready-id"),
+            oldest_ready_age: m.u64("oldest-ready-age"),
+            oldest_delayed_age: m.u64("oldest-delayed-age"),
+            oldest_buried_age: m.u64("oldest-buried-age"),
+            cmd_pause_tube: m.u64("cmd-pause-tube"),
+            pause: m.u64("pause"),
+            pause_time_left: m.u64("pause-time-left"),
+            bury_rate: m.f64("bury-rate"),
+            processing_time_ewma: m.f64("processing-time-ewma"),
+            processing_time_min: m.f64("processing-time-min"),
+            processing_time_max: m.f64("processing-time-max"),
+            processing_time_samples: m.u64("processing-time-samples"),
+            processing_time_fast_threshold: m.f64("processing-time-fast-threshold"),
+            processing_time_ewma_fast: m.f64("processing-time-ewma-fast"),
+            processing_time_samples_fast: m.u64("processing-time-samples-fast"),
+            processing_time_ewma_slow: m.f64("processing-time-ewma-slow"),
+            processing_time_samples_slow: m.u64("processing-time-samples-slow"),
+            processing_time_p50: m.f64("processing-time-p50"),
+            processing_time_p95: m.f64("processing-time-p95"),
+            processing_time_p99: m.f64("processing-time-p99"),
+            queue_time_ewma: m.f64("queue-time-ewma"),
+            queue_time_min: m.f64("queue-time-min"),
+            queue_time_max: m.f64("queue-time-max"),
+            queue_time_samples: m.u64("queue-time-samples"),
+            cmd_delete: m.u64("cmd-delete"),
+            total_idp_dedups_ready: m.u64("total-idp-dedups-ready"),
+            total_idp_dedups_reserved: m.u64("total-idp-dedups-reserved"),
+            total_idp_dedups_delayed: m.u64("total-idp-dedups-delayed"),
+            total_idp_dedups_buried: m.u64("total-idp-dedups-buried"),
+            total_idp_dedups_deleted: m.u64("total-idp-dedups-deleted"),
+            other: m.rest(),
         }
     }
 }
@@ -349,34 +455,38 @@ pub struct JobStats {
     pub concurrency_key: String,
     pub concurrency_limit: u64,
     pub file: u64,
+    /// Everything else the server sent. See [`StatValue`].
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub other: BTreeMap<String, StatValue>,
 }
 
 impl JobStats {
     pub fn from_yaml(yaml: &str) -> Self {
-        let m = parse_yaml_map(yaml);
+        let mut m = Fields::parse(yaml);
         Self {
-            id: get_u64(&m, "id"),
-            tube: get_str(&m, "tube"),
-            state: get_str(&m, "state"),
-            pri: get_u64(&m, "pri"),
-            age: get_u64(&m, "age"),
-            delay: get_u64(&m, "delay"),
-            ttr: get_u64(&m, "ttr"),
-            time_left: get_u64(&m, "time-left"),
-            time_reserved: get_u64(&m, "time-reserved"),
-            reserves: get_u64(&m, "reserves"),
-            timeouts: get_u64(&m, "timeouts"),
-            disconnects: get_u64(&m, "disconnects"),
-            releases: get_u64(&m, "releases"),
-            buries: get_u64(&m, "buries"),
-            kicks: get_u64(&m, "kicks"),
-            idempotency_key: get_str(&m, "idempotency-key"),
-            idempotency_ttl: get_u64(&m, "idempotency-ttl"),
-            group: get_str(&m, "group"),
-            after_group: get_str(&m, "after-group"),
-            concurrency_key: get_str(&m, "concurrency-key"),
-            concurrency_limit: get_u64(&m, "concurrency-limit"),
-            file: get_u64(&m, "file"),
+            id: m.u64("id"),
+            tube: m.str("tube"),
+            state: m.str("state"),
+            pri: m.u64("pri"),
+            age: m.u64("age"),
+            delay: m.u64("delay"),
+            ttr: m.u64("ttr"),
+            time_left: m.u64("time-left"),
+            time_reserved: m.u64("time-reserved"),
+            reserves: m.u64("reserves"),
+            timeouts: m.u64("timeouts"),
+            disconnects: m.u64("disconnects"),
+            releases: m.u64("releases"),
+            buries: m.u64("buries"),
+            kicks: m.u64("kicks"),
+            idempotency_key: m.str("idempotency-key"),
+            idempotency_ttl: m.u64("idempotency-ttl"),
+            group: m.str("group"),
+            after_group: m.str("after-group"),
+            concurrency_key: m.str("concurrency-key"),
+            concurrency_limit: m.u64("concurrency-limit"),
+            file: m.u64("file"),
+            other: m.rest(),
         }
     }
 }
@@ -676,6 +786,44 @@ queue-time-samples: 28089
         assert!(!in_memory.binlog_failed);
         // Servers before tuber 0.16.0 don't report it.
         assert!(!ServerStats::from_yaml("---\nbinlog-enabled: true\n").binlog_failed);
+    }
+
+    /// From a tuber 0.26.0: what has no field of its own is kept, and what has
+    /// one isn't in there twice.
+    #[test]
+    fn keeps_the_stats_it_has_no_field_for() {
+        let t = TubeStats::from_yaml(
+            "---\nname: \"q\"\ntotal-jobs: 7\nlongest-time-ready: 12\ntime-ready-p95: 0.250000\n\
+             time-ready-within: {0.001: 2, 1: 5, 86400: 7}\ntime-reserved-groups: {0.035: 0.689, 5.82: 0.311}\n\
+             time-reserved-recent: {}\nfancy: true\nlabel: \"12\"\nserial: 1e5\nodd: inf\n",
+        );
+        let int = StatValue::Int;
+        let text = |s: &str| StatValue::Text(s.to_string());
+        let map = |pairs: &[(&str, StatValue)]| {
+            StatValue::Map(pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect())
+        };
+        let expected = [
+            ("fancy", StatValue::Bool(true)),
+            ("label", text("12")),
+            ("longest_time_ready", int(12)),
+            ("odd", text("inf")),
+            ("serial", text("1e5")),
+            ("time_ready_p95", StatValue::Float(0.25)),
+            ("time_ready_within", map(&[("0.001", int(2)), ("1", int(5)), ("86400", int(7))])),
+            ("time_reserved_groups", map(&[("0.035", StatValue::Float(0.689)), ("5.82", StatValue::Float(0.311))])),
+            ("time_reserved_recent", map(&[])),
+        ];
+        assert_eq!(t.other, expected.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+
+        assert_eq!(t.number("longest_time_ready"), Some(12.0));
+        assert_eq!(t.number("time_ready_p95"), Some(0.25));
+        assert_eq!(t.number("label"), None, "text isn't a number");
+        assert_eq!(t.run_time_groups(), [(0.035, 0.689), (5.82, 0.311)]);
+
+        let old = TubeStats::from_yaml(PAUSED_TUBE);
+        assert!(old.other.is_empty(), "{:?}", old.other);
+        assert_eq!(old.number("longest_time_ready"), None);
+        assert!(old.run_time_groups().is_empty());
     }
 
     #[test]

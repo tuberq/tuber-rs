@@ -108,6 +108,11 @@ A job body that is UTF-8 comes out as `"body"`; one that isn't comes out
 base64-encoded as `"body_base64"`, since a JSON string can't hold arbitrary
 bytes.
 
+`stats`, `stats-tube` and `stats-job` give every field the server sends. Where
+the server sends a map, as in `stats-tube`'s `time-ready-within`, it's an object,
+its keys in seconds: `jq '.time_ready_within["30"]'` is how many jobs started
+within 30 seconds (tuber 0.25.0).
+
 `list-cons` lists only keys with settings of their own. One that only jobs name
 (`--concurrency user-42`) isn't listed, as there may be one per user, but
 `stats-con user-42` shows it while it has jobs. An `interval` is in milliseconds.
@@ -226,7 +231,8 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Live server stats: version, uptime, connections, memory and disk headroom, drain status, and a red `WAL FAILED` when persistence has stopped and puts are being refused
 - Per-tube job counts in fixed, colour-coded columns — ready, urgent, reserved, delayed, held, buried — beside a log-scaled bar sizing each tube against the busiest
 - Throughput rates: puts/s, reserves/s, deletes/s, and the two ways a reserved job goes back to the queue without its worker saying so: timeouts/s (its TTR ran out) and disconnects/s (its worker's connection closed; tuber 0.17.0-dev.4 and later). Puts, reserves and deletes count jobs, batched or not. A `reserve-batch` counted 1 however many jobs it handed over until tuber 0.18.0, which counts each, so reserves/s jumps on upgrading wherever workers batch
-- A detail pane for whichever tube the cursor is on: bimodal processing EWMA, percentiles, oldest job ages, bury rate, `idp:` dedups (a dedup against a buried job in red), jobs requeued by a timeout or a disconnect, watcher counts
+- How long each tube's longest-waiting job has waited, in yellow while the tube is short of workers: it has had a job that could start, and no worker free to take it, so more workers would help (tuber 0.26.0)
+- A detail pane for whichever tube the cursor is on: how long its quick jobs and its slow ones run, percentiles of run times and waits, oldest job ages, bury rate, `idp:` dedups (a dedup against a buried job in red), jobs requeued by a timeout or a disconnect, watcher counts
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
@@ -386,10 +392,10 @@ version.
 | tuber 0.13.0 - gr | up 41m | conns: 105 (producers:68 workers:35 ...)   |
 | Mem: 77.7% (875.4MB / 1.1GB) | TOAST: 75% live | Disk: 57.1% (1.1/2.0G)|
 +------------------------------------------------------------------------+
-|              total     ready  urgnt  resvd  delay buried  size    ewma |
-|     book    10.1K —     9.9K      ·      ·      ·    145  ███████░  9ms |
-|   covers     1.6M ⇊     1.6M      ·    124     23      ·  ████████ 79ms |
-|     work      907 ↓      109    780      4     14      ·  ████░░░░ 10ms |
+|              total     ready  urgnt  resvd  delay buried  size    wait |
+|     book    10.1K —     9.9K      ·      ·      ·    145  ███████░  51s |
+|   covers     1.6M ⇊     1.6M      ·    124     23      · ████████ 4m12s |
+|     work      907 ↓      109    780      4     14      ·  ████░░░░   9s |
 |             ────────────────────────────────────────────               |
 |▌   server     1.9M       1.9M    988    343     17   1.0K              |
 +------------------------------------------------------------------------+
@@ -397,9 +403,9 @@ version.
 | Timeouts: 0.0/s  Disconnects: 0.0/s  Buried: 1043 total                |
 | covers ----------------------------------------------------------------|
 | jobs     1.6M ready · 124 delayed · 23 buried                          |
-| runtime  79ms fast · 862ms slow · 100ms p50 · 1.3s p95 · 1.6s p99      |
-| oldest   4m12s ready · 1m3s delayed · 2d3h buried                      |
-| waiting  41.7m in queue · 8ms-4.2s over 1.2M runs · 0.02/s buried      |
+| runtime  79ms for 75% · 862ms for 25% · 100ms p50 · 1.3s p95           |
+| oldest   4m12s ready · 2s reserved · 1m3s delayed · 2d3h buried        |
+| waiting  1.2s p50 · 3.1s p95 · short of workers · 0.02/s buried        |
 | requeued 4 timeouts · 2 disconnects                                    |
 | clients  3 using · 5 watching · 0 waiting · 1.2M reserves              |
 | ↑↓  p pause  K kick  f flush  s sort: name  e show 11 empty  q quit    |
@@ -423,13 +429,25 @@ Its fill is split linearly between the states, so the colours read as the real
 mix — a handful of buried jobs in a large queue correctly claims no cell, and the
 red count column is what makes it visible.
 
+The `wait` column is how long the tube's longest-waiting ready job has been
+ready. It's yellow while the tube is short of workers. A long wait that isn't
+yellow is one more workers wouldn't help: a `con:` or `rate:` key or a pause is
+holding the jobs back. In the pane, `runtime` is how long workers hold the
+tube's jobs, and if they're of more than one kind, such as quick ones with
+nothing to do and slow ones with real work, how long each takes and its share
+of the jobs. `waiting` is how long jobs wait for a worker, and says so when the
+tube is short of them.
+
+Those need tuber 0.25.0, and 0.26.0 for being short of workers. From an older
+server, or beanstalkd, the last column is `ewma`, the average run time, and the
+pane has the figures that tuber has had for longer.
+
 The `server` row carries the whole server's totals in those same columns. They
 are the server's own figures rather than the sum of the rows above, which would
 change as you scroll or as `e` hides and shows tubes. It takes the cursor like a
 tube: select it and the pane below describes the server instead — rates, memory
-and disk headroom, the WAL and TOAST counters, anything the server has had to
-repair, and the fast/slow threshold the per-tube runtime line is measured
-against. `p`, `u` and `K` have no tube to act on there and say so.
+and disk headroom, the WAL and TOAST counters, and anything the server has had
+to repair. `p`, `u` and `K` have no tube to act on there and say so.
 
 The pane's lines are in reading order, so a terminal too short for all of them
 keeps the ones you would have read first and reports the rest in its heading.

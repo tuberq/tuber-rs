@@ -75,6 +75,42 @@ fn a_server_that_does_not_count_them_reads_zero() {
     assert_eq!(v["disconnects"], 0);
 }
 
+/// A stat this client has no field for is passed on, so a newer server's show
+/// up. `time-ready-within` and the like become objects, in the server's order.
+#[test]
+fn stats_it_does_not_know_are_passed_on() {
+    let tube = "---\nname: \"emails\"\ntotal-jobs: 7\nlongest-time-ready: 12\ntime-ready-p95: 0.25\n\
+                time-ready-within: {0.5: 2, 5: 4, 10: 6, 30: 7}\ntime-reserved-groups: {}\n";
+    let v = stats_json(tube, &["stats-tube", "emails"]);
+    assert_eq!(v["total_jobs"], 7);
+    assert_eq!(v["longest_time_ready"], 12);
+    assert_eq!(v["time_ready_p95"], 0.25);
+    assert_eq!(v["time_ready_within"]["30"], 7);
+    assert_eq!(v["time_reserved_groups"], serde_json::json!({}));
+
+    let v = stats_json("---\nid: 7\nstate: ready\ntime-ready: 3\nrate-key: \"12345\"\n", &["stats-job", "7"]);
+    assert_eq!(v["time_ready"], 3);
+    assert_eq!(v["rate_key"], "12345", "quoted, so text");
+
+    let v = stats_json("---\nuptime: 5\nconnections-refused: 2\n", &["stats"]);
+    assert_eq!(v["uptime"], 5);
+    assert_eq!(v["connections_refused"], 2);
+
+    let raw = |format: &str| {
+        let args = ["--format", format, "stats-tube", "emails"];
+        String::from_utf8(tuber_cli(&scripted_server(&[ok(tube)]), &args, b"").stdout).unwrap()
+    };
+    let json = raw("json");
+    assert!(
+        json.contains("\"time_ready_within\": {\n    \"0.5\": 2,\n    \"5\": 4,\n    \"10\": 6,\n    \"30\": 7\n  }"),
+        "{json}"
+    );
+    // A field sent twice is one some readers of JSON refuse.
+    assert_eq!(json.matches("total_jobs").count(), 1, "{json}");
+    let text = raw("text");
+    assert!(text.contains("time_ready_within:\n  0.5: 2\n  5: 4\n  10: 6\n  30: 7\n"), "{text}");
+}
+
 /// The keys' stats, from a tuber 0.24.0: a limit and how much of it is in use,
 /// or a pace.
 #[test]

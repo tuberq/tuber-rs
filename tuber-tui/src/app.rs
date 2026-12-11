@@ -389,6 +389,18 @@ impl App {
         self.previous_tube(name).map(|t| t.current_total())
     }
 
+    /// Whether the tube is short of workers: since the last poll it has had a
+    /// job that could start, and no worker free to take it. The server counts
+    /// those seconds from 0.26.0, once a second, so polls closer together than
+    /// that can miss some.
+    pub fn short_of_workers(&self, tube: &TubeStats) -> bool {
+        let seconds = |tube: &TubeStats| tube.number("time_short_of_workers");
+        match (seconds(tube), self.previous_tube(&tube.name).and_then(seconds)) {
+            (Some(now), Some(before)) => now > before,
+            _ => false,
+        }
+    }
+
     /// Get rates for server-level throughput counters.
     pub fn server_rates(&self) -> ServerRates {
         let (Some(cur), Some(prev)) = (&self.server().current, &self.server().previous) else {
@@ -582,6 +594,28 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tuber_lib::model::ServerStats;
+
+    /// The server's count of seconds only says a tube is short of workers
+    /// while it grows.
+    #[test]
+    fn a_tube_is_short_of_workers_while_its_count_grows() {
+        let mut app = test_support::app_with(Vec::new());
+        let mut poll = |seconds: Option<f64>| {
+            let count = seconds.map(|s| format!("time-short-of-workers: {s:.3}\n")).unwrap_or_default();
+            let tube = TubeStats::from_yaml(&format!("name: \"q\"\ncurrent-jobs-ready: 1\n{count}"));
+            app.update(0, Snapshot::new(ServerStats::from_yaml("version: tuber\n"), vec![tube]));
+            app.short_of_workers(app.tube_by_name("q").unwrap())
+        };
+        assert!(!poll(Some(40.0)), "nothing to compare with");
+        assert!(poll(Some(41.0)));
+        assert!(poll(Some(42.5)));
+        assert!(!poll(Some(42.5)));
+        assert!(!poll(Some(0.0)), "the server restarted");
+        assert!(poll(Some(1.0)));
+        assert!(!poll(None), "an older server");
+        assert!(!poll(None));
+    }
 
     #[test]
     fn bare_numbers_are_seconds() {

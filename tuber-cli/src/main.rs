@@ -862,7 +862,13 @@ fn print_text(
     let pad = " ".repeat(indent);
     match value {
         serde_json::Value::Object(map) => {
-            for (k, v) in map {
+            let mut fields: Vec<_> = map.iter().collect();
+            // Seconds, as a stat's `within` counts have: 5 comes before 10.
+            fields.sort_by(|(a, _), (b, _)| match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(a), Ok(b)) => a.total_cmp(&b),
+                _ => a.cmp(b),
+            });
+            for (k, v) in fields {
                 match v {
                     serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
                         writeln!(out, "{pad}{k}:")?;

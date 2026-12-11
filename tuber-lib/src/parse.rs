@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use crate::model::StatValue;
+use std::collections::{BTreeMap, HashMap};
 
 /// Parse simple YAML `key: value` lines into a map.
 pub fn parse_yaml_map(yaml: &str) -> HashMap<&str, &str> {
@@ -43,6 +44,41 @@ pub fn get_f64(map: &HashMap<&str, &str>, key: &str) -> f64 {
 /// Get a bool value from the map (checks for "true").
 pub fn get_bool(map: &HashMap<&str, &str>, key: &str) -> bool {
     map.get(key).map(|v| *v == "true").unwrap_or(false)
+}
+
+/// A stats reply's fields, taken out as they're read, so that [`rest`] is the
+/// ones nothing here knows.
+///
+/// [`rest`]: Self::rest
+pub(crate) struct Fields<'a>(HashMap<&'a str, &'a str>);
+
+impl<'a> Fields<'a> {
+    pub fn parse(yaml: &'a str) -> Self {
+        Self(yaml.lines().filter_map(|line| line.split_once(": ")).map(|(k, v)| (k.trim(), v.trim())).collect())
+    }
+
+    pub fn str(&mut self, key: &str) -> String {
+        self.0.remove(key).unwrap_or("").trim_matches('"').to_string()
+    }
+
+    /// 0 if it's absent, as from an older server.
+    pub fn u64(&mut self, key: &str) -> u64 {
+        self.0.remove(key).and_then(|v| v.parse().ok()).unwrap_or(0)
+    }
+
+    pub fn f64(&mut self, key: &str) -> f64 {
+        self.0.remove(key).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
+
+    pub fn bool(&mut self, key: &str) -> bool {
+        self.0.remove(key) == Some("true")
+    }
+
+    /// What's left, by the names the structs' own fields have in JSON:
+    /// `time-ready-p95` is `time_ready_p95`.
+    pub fn rest(self) -> BTreeMap<String, StatValue> {
+        self.0.into_iter().map(|(k, v)| (k.replace('-', "_"), StatValue::parse(v))).collect()
+    }
 }
 
 #[cfg(test)]
