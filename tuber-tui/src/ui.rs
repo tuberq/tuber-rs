@@ -634,22 +634,23 @@ fn reported_name(server: &Server) -> Option<&str> {
 }
 
 /// The colour a server takes in the server list when something about it wants
-/// looking at, or `None`. Red is an outage already: no connection, or a WAL
-/// that has stopped taking puts. Yellow is one on its way: draining, or memory
-/// or disk past the top bar's warning level. Worked out the same way as the top
-/// bar, so a server's name and its own bar cannot disagree about it.
+/// looking at, or `None`. Red is an outage already: no connection, a WAL that
+/// has stopped taking puts, or puts refused for want of room. Yellow is one on
+/// its way: draining, or memory or disk past the top bar's warning level.
+/// Worked out the same way as the top bar, so a server's name and its own bar
+/// cannot disagree about it.
 fn server_alert(server: &Server) -> Option<Color> {
     if server.error.is_some() {
         return Some(Color::Red);
     }
     let s = &server.current.as_ref()?.server;
-    if s.binlog_failed {
+    if s.binlog_failed || refusing(server) {
         return Some(Color::Red);
     }
-    let usage = [memory_use(s), disk_use(s)]
+    let usage = [memory_use(s), s.storage_in_use()]
         .into_iter()
         .flatten()
-        .map(|(used, limit)| usage_colour(percent(used, limit)));
+        .map(|(used, limit)| usage_colour(full_percent(used, limit)));
     let mut alert = s.draining.then_some(Color::Yellow);
     for colour in usage {
         match colour {
@@ -667,11 +668,14 @@ fn memory_use(s: &ServerStats) -> Option<(u64, u64)> {
     (s.max_jobs_size > 0).then(|| (s.memory_in_use(), s.max_jobs_size))
 }
 
-/// Disk in use — the WAL and the TOAST store — and the server's limit on it,
-/// when it has one.
-fn disk_use(s: &ServerStats) -> Option<(u64, u64)> {
-    (s.max_storage_bytes > 0)
-        .then(|| (s.binlog_total_bytes + s.toast_total_bytes, s.max_storage_bytes))
+/// Whether the server refused a put for want of memory or disk since the poll
+/// before (tuber 0.28.0). Between two polls, so it goes once the refusals
+/// stop; the server pane keeps the counts.
+fn refusing(server: &Server) -> bool {
+    match (&server.current, &server.previous) {
+        (Some(cur), Some(prev)) => cur.server.puts_refused() > prev.server.puts_refused(),
+        _ => false,
+    }
 }
 
 /// The top bar's content.
@@ -745,9 +749,15 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )]);
     }
+    if refusing(app.server()) {
+        headroom.push(vec![Span::styled(
+            "REFUSING PUTS",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )]);
+    }
     let in_use = s.memory_in_use();
     if let Some((used, limit)) = memory_use(s) {
-        let pct = percent(used, limit);
+        let pct = full_percent(used, limit);
         headroom.push(labelled(
             "Mem",
             format!("{:.1}% ({} / {})", pct, format_bytes(used), format_bytes(limit)),
@@ -762,8 +772,8 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
         let pct = percent(s.toast_live_bytes, s.toast_total_bytes);
         headroom.push(labelled("TOAST", format!("{pct:.0}% live"), Color::Reset));
     }
-    if let Some((used, limit)) = disk_use(s) {
-        let pct = percent(used, limit);
+    if let Some((used, limit)) = s.storage_in_use() {
+        let pct = full_percent(used, limit);
         headroom.push(labelled(
             "Disk",
             format!("{:.1}% ({} / {})", pct, format_bytes(used), format_bytes(limit)),
@@ -1503,23 +1513,26 @@ fn pair(value: String, label: &str) -> Vec<Span<'static>> {
     spans
 }
 
-/// A TTR timeout and a closed connection: the two ways a reserved job goes
-/// back to the queue without its worker saying so. Each count that isn't 0,
-/// with its rate while it's moving; empty when neither has happened.
+/// Two counts read together, such as a TTR timeout and a closed connection,
+/// the two ways a reserved job goes back to the queue without its worker
+/// saying so. Each that isn't 0, with its rate while it's moving, in yellow,
+/// or in `moving` while it is; empty when neither has happened.
 ///
-/// They share a line because they're read together. At the ends of other
-/// lines (`rates`, `commands`, `clients`) the pair ran past 80 columns.
-fn requeued_spans(counts: [(u64, f64, &str); 2]) -> Vec<Span<'static>> {
+/// A pair shares a line. At the ends of other lines (`rates`, `commands`,
+/// `clients`) the requeued pair ran past 80 columns.
+fn paired_counts(counts: [(u64, f64, &str); 2], moving: Color) -> Vec<Span<'static>> {
     joined(
         counts
             .into_iter()
             .filter(|(n, _, _)| *n > 0)
             .map(|(n, rate, what)| {
                 let mut text = format!("{} {what}", format_number(n));
+                let mut colour = Color::Yellow;
                 if rate > 0.0 {
                     text.push_str(&format!(" ({rate:.1}/s)"));
+                    colour = moving;
                 }
-                vec![Span::styled(text, Style::default().fg(Color::Yellow))]
+                vec![Span::styled(text, Style::default().fg(colour))]
             })
             .collect(),
     )
@@ -1689,10 +1702,10 @@ fn tube_detail_lines(tube: &TubeStats, short: bool) -> Vec<DetailLine> {
     }
 
     // Jobs that went back to the queue without their worker saying so.
-    let requeued = requeued_spans([
-        (tube.total_timeouts, 0.0, "timeouts"),
-        (tube.total_disconnects, 0.0, "disconnects"),
-    ]);
+    let requeued = paired_counts(
+        [(tube.total_timeouts, 0.0, "timeouts"), (tube.total_disconnects, 0.0, "disconnects")],
+        Color::Yellow,
+    );
     if !requeued.is_empty() {
         lines.push(DetailLine { label: "requeued", spans: requeued });
     }
@@ -1758,7 +1771,7 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
     let mut memory = vec![match server.max_jobs_size {
         0 => pair(format_bytes(in_use), in_what),
         max => {
-            let pct = percent(in_use, max);
+            let pct = full_percent(in_use, max);
             vec![
                 Span::styled(
                     format!("{} / {} ({:.1}%)", format_bytes(in_use), format_bytes(max), pct),
@@ -1789,21 +1802,32 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
         });
     }
 
-    if server.max_storage_bytes > 0 {
-        let used = server.binlog_total_bytes + server.toast_total_bytes;
-        let pct = percent(used, server.max_storage_bytes);
-        lines.push(DetailLine {
-            label: "disk",
-            spans: vec![Span::styled(
-                format!(
-                    "{} / {} ({:.1}%)",
-                    format_bytes(used),
-                    format_bytes(server.max_storage_bytes),
-                    pct
-                ),
-                Style::default().fg(usage_colour(pct)),
-            )],
-        });
+    // Of what puts can use: tuber keeps a WAL segment back from its limit for
+    // the deletes that free room.
+    if let Some((used, limit)) = server.storage_in_use() {
+        let pct = full_percent(used, limit);
+        let mut disk = vec![vec![Span::styled(
+            format!("{} / {} ({:.1}%)", format_bytes(used), format_bytes(limit), pct),
+            Style::default().fg(usage_colour(pct)),
+        )]];
+        let kept = server.max_storage_bytes - limit;
+        if kept > 0 {
+            disk.push(pair(format_bytes(kept), "kept for deletes"));
+        }
+        lines.push(DetailLine { label: "disk", spans: joined(disk) });
+    }
+
+    // Jobs refused for want of room, since the server started: red while it's
+    // still refusing them.
+    let refused = paired_counts(
+        [
+            (server.puts_refused_memory, rates.refused_memory, "for memory"),
+            (server.puts_refused_storage, rates.refused_storage, "for disk"),
+        ],
+        Color::Red,
+    );
+    if !refused.is_empty() {
+        lines.push(DetailLine { label: "refused", spans: refused });
     }
 
     if server.binlog_failed {
@@ -1884,10 +1908,13 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
     // Jobs that went back to the queue without their worker saying so. Not
     // lost, since they run again, but a worker that keeps dying or running
     // past its TTR shows up here first.
-    let requeued = requeued_spans([
-        (server.job_timeouts, rates.timeouts, "timeouts"),
-        (server.job_disconnects, rates.disconnects, "disconnects"),
-    ]);
+    let requeued = paired_counts(
+        [
+            (server.job_timeouts, rates.timeouts, "timeouts"),
+            (server.job_disconnects, rates.disconnects, "disconnects"),
+        ],
+        Color::Yellow,
+    );
     if !requeued.is_empty() {
         lines.push(DetailLine { label: "requeued", spans: requeued });
     }
@@ -2096,6 +2123,15 @@ fn percent(part: u64, whole: u64) -> f64 {
         return 0.0;
     }
     part as f64 / whole as f64 * 100.0
+}
+
+/// How full a budget is, as tuber's `/status` has it: at 100 it takes no
+/// more, so a limit of 0 is full, where [`percent`] of nothing is 0.
+fn full_percent(used: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        return 100.0;
+    }
+    percent(used, limit)
 }
 
 /// The colour a used-of-available percentage earns. Shared so the top bar and
@@ -3119,6 +3155,7 @@ mod tests {
         let mut snap = busy_server_app().servers.remove(0).current.unwrap();
         snap.server.current_schedules = 9;
         snap.server.tcp_keepalive = 60;
+        snap.server.puts_refused_memory = 1;
         snap.cons = vec![con("api", 4, 1, 2)];
         snap.rates = vec![rate("api", 500, 0, 2)];
         snap.keys_omitted = 1;
@@ -3128,7 +3165,7 @@ mod tests {
         tube.pause_time_left = 30;
         let labels: Vec<&str> = server_detail_lines(
             &snap,
-            ServerRates { puts: 1.0, reserves: 1.0, deletes: 1.0, timeouts: 1.0, disconnects: 1.0 },
+            ServerRates { puts: 1.0, reserves: 1.0, deletes: 1.0, timeouts: 1.0, disconnects: 1.0, ..Default::default() },
             80,
         )
             .into_iter()
@@ -3484,6 +3521,63 @@ mod tests {
         app.servers[1].current.as_mut().unwrap().server.binlog_total_bytes = 80;
         assert_eq!(server_alert(&app.servers[1]), Some(Color::Red), "disk at 95%");
         assert_eq!(server_alert(&app.servers[0]), None);
+    }
+
+    /// Tuber keeps a WAL segment back from `--max-storage-bytes`, so puts are
+    /// refused before the WAL and bodies reach it. The disk figures are of
+    /// what puts can use, as `/status`'s `storage_percent` is: 81 MB of the
+    /// 90 MB left by a 100 MB limit is 90%, not 81%.
+    #[test]
+    fn disk_is_counted_as_status_counts_it() {
+        let server = ServerStats::from_yaml(
+            "version: tuber 0.28.0\nbinlog-enabled: true\nmax-storage-bytes: 104857600\n\
+             binlog-max-size: 10485760\nbinlog-total-bytes: 41943040\ntoast-total-bytes: 42991616\n",
+        );
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot::new(server, sample_tubes()));
+        app.server_mut().selected = Some(Selection::Server);
+        let lines = draw_frame(&app, 100, 34);
+        let frame = lines.join("\n");
+
+        assert!(frame.contains("Disk: 90.0% (81.0MB / 90.0MB)"), "top bar:\n{frame}");
+        assert_eq!(
+            detail_line(&lines, "disk").as_deref(),
+            Some("81.0MB / 90.0MB (90.0%) \u{00b7} 10.0MB kept for deletes")
+        );
+        assert_eq!(server_alert(app.server()), Some(Color::Red), "90% is red");
+
+        // A limit no bigger than a segment leaves puts nothing: full, not 0%.
+        app.server_mut().current.as_mut().unwrap().server.max_storage_bytes = 10485760;
+        let frame = draw_frame(&app, 100, 34).join("\n");
+        assert!(frame.contains("Disk: 100.0% (81.0MB / 0B)"), "top bar:\n{frame}");
+    }
+
+    /// A put refused for want of room since the poll before turns the server
+    /// red and says so in its bar. Once they stop, both go, and the pane keeps
+    /// the counts.
+    #[test]
+    fn refused_puts_turn_a_server_red_while_they_go_on() {
+        let stats = |memory: u64, storage: u64| {
+            ServerStats::from_yaml(&format!(
+                "version: tuber 0.28.0\nputs-refused-memory: {memory}\nputs-refused-storage: {storage}\n"
+            ))
+        };
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot::new(stats(0, 2), sample_tubes()));
+        assert_eq!(server_alert(app.server()), None, "refused before the first poll");
+        app.update(0, Snapshot::new(stats(5, 2), sample_tubes()));
+        app.server_mut().selected = Some(Selection::Server);
+        assert_eq!(server_alert(app.server()), Some(Color::Red));
+        let lines = draw_frame(&app, 100, 34);
+        assert!(lines.join("\n").contains("REFUSING PUTS"), "{lines:#?}");
+        let refused = detail_line(&lines, "refused").unwrap();
+        assert!(refused.starts_with("5 for memory (") && refused.ends_with("/s) \u{00b7} 2 for disk"), "{refused:?}");
+
+        app.update(0, Snapshot::new(stats(5, 2), sample_tubes()));
+        assert_eq!(server_alert(app.server()), None);
+        let lines = draw_frame(&app, 100, 34);
+        assert!(!lines.join("\n").contains("REFUSING PUTS"), "{lines:#?}");
+        assert_eq!(detail_line(&lines, "refused").as_deref(), Some("5 for memory \u{00b7} 2 for disk"));
     }
 
     /// Short of room, the ports go when every server shares one — they tell

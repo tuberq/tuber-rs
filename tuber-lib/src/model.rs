@@ -176,6 +176,10 @@ pub struct ServerStats {
     /// and from servers before tuber 0.16.0.
     pub binlog_failed: bool,
     pub binlog_total_bytes: u64,
+    /// Largest WAL segment. Tuber keeps one back from `max_storage_bytes`; see
+    /// [`storage_in_use`](Self::storage_in_use).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub binlog_max_size: u64,
     pub binlog_file_count: u64,
     pub binlog_current_index: u64,
     pub binlog_oldest_index: u64,
@@ -183,6 +187,14 @@ pub struct ServerStats {
     pub toast_live_bytes: u64,
     pub toast_segments: u64,
     pub max_storage_bytes: u64,
+    /// Jobs refused `OUT_OF_MEMORY`, for `max_jobs_size`, since the server
+    /// started (tuber 0.28.0; 0 before).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub puts_refused_memory: u64,
+    /// Jobs refused `OUT_OF_STORAGE`, for `max_storage_bytes`, since the
+    /// server started (tuber 0.28.0; 0 before).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub puts_refused_storage: u64,
     pub toast_compactions_total: u64,
     pub toast_bodies_migrated_total: u64,
     pub toast_bodies_dropped_corrupted: u64,
@@ -206,6 +218,37 @@ impl ServerStats {
     /// `current_jobs_size` alone.
     pub fn memory_in_use(&self) -> u64 {
         self.current_jobs_size.saturating_add(self.current_schedules_size)
+    }
+
+    /// Disk in use and the limit puts have on it, as tuber 0.28.0's `/status`
+    /// counts them for `storage_percent`, or `None` with no limit. In use is
+    /// the WAL and the bodies. The limit is `max_storage_bytes` less one WAL
+    /// segment, which tuber keeps back for the deletes and other changes that
+    /// free room, so a put is refused `OUT_OF_STORAGE` once it won't fit in
+    /// what's left, and every put once in use reaches it. Older tubers refuse
+    /// puts by the same sum.
+    pub fn storage_in_use(&self) -> Option<(u64, u64)> {
+        // tuber's MIN_WAL_RESERVE: the least it keeps back, whatever the
+        // segment size.
+        const MIN_WAL_RESERVE: u64 = 64 * 1024;
+        if self.max_storage_bytes == 0 {
+            return None;
+        }
+        // A failed WAL writes nothing, so nothing is kept back for it.
+        let reserve = match self.binlog_enabled {
+            true => self.binlog_max_size.max(MIN_WAL_RESERVE),
+            false => 0,
+        };
+        Some((
+            self.binlog_total_bytes.saturating_add(self.toast_total_bytes),
+            self.max_storage_bytes.saturating_sub(reserve),
+        ))
+    }
+
+    /// Jobs refused for want of memory or disk since the server started
+    /// (tuber 0.28.0; 0 before).
+    pub fn puts_refused(&self) -> u64 {
+        self.puts_refused_memory.saturating_add(self.puts_refused_storage)
     }
 
     pub fn from_yaml(yaml: &str) -> Self {
@@ -250,6 +293,7 @@ impl ServerStats {
             binlog_enabled: m.bool("binlog-enabled"),
             binlog_failed: m.bool("binlog-failed"),
             binlog_total_bytes: m.u64("binlog-total-bytes"),
+            binlog_max_size: m.u64("binlog-max-size"),
             binlog_file_count: m.u64("binlog-file-count"),
             binlog_current_index: m.u64("binlog-current-index"),
             binlog_oldest_index: m.u64("binlog-oldest-index"),
@@ -257,6 +301,8 @@ impl ServerStats {
             toast_live_bytes: m.u64("toast-live-bytes"),
             toast_segments: m.u64("toast-segments"),
             max_storage_bytes: m.u64("max-storage-bytes"),
+            puts_refused_memory: m.u64("puts-refused-memory"),
+            puts_refused_storage: m.u64("puts-refused-storage"),
             toast_compactions_total: m.u64("toast-compactions-total"),
             toast_bodies_migrated_total: m.u64("toast-bodies-migrated-total"),
             toast_bodies_dropped_corrupted: m.u64("toast-bodies-dropped-corrupted"),
@@ -786,6 +832,30 @@ queue-time-samples: 28089
         assert!(!in_memory.binlog_failed);
         // Servers before tuber 0.16.0 don't report it.
         assert!(!ServerStats::from_yaml("---\nbinlog-enabled: true\n").binlog_failed);
+    }
+
+    /// The figures tuber 0.28.0's `/status` gives as `storage_percent`: one
+    /// WAL segment comes off the limit, or 64 KiB if segments are smaller.
+    #[test]
+    fn storage_in_use_is_what_status_counts() {
+        let yaml = "---\nmax-storage-bytes: 1000000000\nbinlog-total-bytes: 300000000\n\
+                    toast-total-bytes: 336000000\nbinlog-max-size: 10485760\nbinlog-enabled: true\n\
+                    puts-refused-memory: 3\nputs-refused-storage: 4\n";
+        let s = ServerStats::from_yaml(yaml);
+        assert_eq!(s.storage_in_use(), Some((636_000_000, 1_000_000_000 - 10_485_760)));
+        assert_eq!((s.puts_refused_memory, s.puts_refused_storage, s.puts_refused()), (3, 4, 7));
+        assert!(!s.other.contains_key("binlog_max_size"), "not kept twice");
+
+        let small = ServerStats { binlog_max_size: 4096, ..s.clone() };
+        assert_eq!(small.storage_in_use(), Some((636_000_000, 1_000_000_000 - 65_536)));
+        let failed = ServerStats { binlog_enabled: false, binlog_failed: true, ..s.clone() };
+        assert_eq!(failed.storage_in_use(), Some((636_000_000, 1_000_000_000)), "nothing kept back");
+        let tiny = ServerStats { max_storage_bytes: 1_000, ..s.clone() };
+        assert_eq!(tiny.storage_in_use(), Some((636_000_000, 0)));
+        let unlimited = ServerStats { max_storage_bytes: 0, ..s };
+        assert_eq!(unlimited.storage_in_use(), None);
+        // Before tuber 0.28.0.
+        assert_eq!(ServerStats::from_yaml("---\ncmd-put: 4\n").puts_refused(), 0);
     }
 
     /// From a tuber 0.26.0: what has no field of its own is kept, and what has
