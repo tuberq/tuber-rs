@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-tuber-lib = { workspace = true, features = ["serde"] }
+tuber-lib = { workspace = true, features = ["serde", "tls"] }
 tokio = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }

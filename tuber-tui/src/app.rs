@@ -109,6 +109,8 @@ pub struct Server {
     pub current: Option<Snapshot>,
     pub previous: Option<Snapshot>,
     pub error: Option<String>,
+    /// Whether polling has stopped over `error`, which trying again won't fix.
+    pub gave_up: bool,
     /// Selection is held by tube *name*, never row index: the list re-sorts
     /// on every poll and an index would slide onto a different tube.
     ///
@@ -124,6 +126,7 @@ impl Server {
             current: None,
             previous: None,
             error: None,
+            gave_up: false,
             selected: None,
         }
     }
@@ -185,7 +188,11 @@ impl App {
         };
         server.previous = server.current.take();
         server.current = Some(snapshot);
-        server.error = None;
+        // A command's snapshot can still land once polling has stopped, and
+        // nothing will follow it.
+        if !server.gave_up {
+            server.error = None;
+        }
         // The cursor is only reconciled on screen; a server out of view gets
         // its turn when it is switched to.
         if index == self.active {
@@ -196,6 +203,14 @@ impl App {
     pub fn set_error(&mut self, index: usize, msg: String) {
         if let Some(server) = self.servers.get_mut(index) {
             server.error = Some(msg);
+        }
+    }
+
+    /// Record that server `index` won't be polled any more, and why.
+    pub fn give_up(&mut self, index: usize, msg: String) {
+        if let Some(server) = self.servers.get_mut(index) {
+            server.error = Some(msg);
+            server.gave_up = true;
         }
     }
 

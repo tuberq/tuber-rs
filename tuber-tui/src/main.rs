@@ -18,8 +18,10 @@ use tuber_lib::model::Snapshot;
 #[derive(Parser)]
 #[command(name = "tuber-tui", version, about = "TUI dashboard for tuber job queue")]
 struct Cli {
-    /// Server addresses [host][:port], one per server to watch; ←/→ or 1-9
-    /// switch between them [default: $TUBER_URLS, a list; else $TUBER_URL,
+    /// Server addresses, one per server to watch; ←/→ or 1-9 switch between
+    /// them. Each is [host][:port], unix:<path>, or
+    /// http[s]://host[:port][/path] for tuber's --http-port or a proxy in
+    /// front of it [default: $TUBER_URLS, a list; else $TUBER_URL,
     /// $TUBER_ADDR, $BEANSTALKD_URL, then localhost:11300]
     #[arg(value_name = "HOST")]
     hosts: Vec<String>,
@@ -91,6 +93,8 @@ fn split_addrs(list: &str) -> Vec<String> {
 enum PollMsg {
     Snapshot(usize, Box<Snapshot>),
     Error(usize, String),
+    /// An error polling has stopped over.
+    GaveUp(usize, String),
     Status { server: usize, msg: String, error: bool },
     /// The system appearance changed, and the terminal is taken to have
     /// followed it.
@@ -369,33 +373,43 @@ fn spawn_command(server: usize, addr: String, command: Command, tx: mpsc::Sender
     });
 }
 
+/// How long the poller waits to connect again to a server that didn't answer.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// Poll server `server` at `addr` every `interval`, reconnecting when the
-/// connection fails, until the app goes away.
+/// connection fails, until the app goes away or an error comes that
+/// reconnecting won't fix: a proxy that refuses us, or an address that can't
+/// work.
 fn spawn_poller(server: usize, addr: String, interval: Duration, tx: mpsc::Sender<PollMsg>) {
     tokio::spawn(async move {
         loop {
-            match TuberClient::connect(&addr).await {
+            let mut answered = false;
+            let (msg, gave_up) = match TuberClient::connect(&addr).await {
                 Ok(mut client) => loop {
                     match client.fetch_snapshot().await {
                         Ok(snap) => {
+                            answered = true;
                             if tx.send(PollMsg::Snapshot(server, Box::new(snap))).await.is_err() {
                                 return;
                             }
                         }
-                        Err(e) => {
-                            let _ = tx.send(PollMsg::Error(server, e.to_string())).await;
-                            break; // reconnect
-                        }
+                        Err(e) => break (e.to_string(), e.will_persist()),
                     }
                     tokio::time::sleep(interval).await;
                 },
-                Err(e) => {
-                    let msg = format!("Connect failed: {e}");
-                    if tx.send(PollMsg::Error(server, msg)).await.is_err() {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
+                Err(e) => (format!("Connect failed: {e}"), e.will_persist()),
+            };
+            let report = match gave_up {
+                true => PollMsg::GaveUp(server, msg),
+                false => PollMsg::Error(server, msg),
+            };
+            if tx.send(report).await.is_err() || gave_up {
+                return;
+            }
+            // One that had been answering is worth trying at once. One that
+            // connects but never answers would otherwise be tried in a spin.
+            if !answered {
+                tokio::time::sleep(RETRY_DELAY).await;
             }
         }
     });
@@ -479,6 +493,7 @@ async fn run(
                 match msg {
                     PollMsg::Snapshot(server, snap) => app.update(server, *snap),
                     PollMsg::Error(server, e) => app.set_error(server, e),
+                    PollMsg::GaveUp(server, e) => app.give_up(server, e),
                     PollMsg::Status { server, msg, error } => app.set_status_for(server, msg, error),
                     PollMsg::Background(background) => app.background = background,
                 }
@@ -691,6 +706,63 @@ mod tests {
         app.set_error(1, "Connect failed".to_string());
         assert!(app.server().error.is_none(), "server 2's error is on screen");
         assert!(app.servers[1].error.is_some());
+    }
+
+    /// A one-connection-at-a-time server that answers whatever it's sent with
+    /// `answer` and hangs up, counting the connections.
+    async fn answering(answer: &'static [u8]) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        (addr, count)
+    }
+
+    /// A refusal that will stand ends the polling, rather than knocking on a
+    /// proxy's door every two seconds; the address's own mistakes do too.
+    #[tokio::test]
+    async fn polling_stops_on_an_error_that_will_persist() {
+        let (proxy, _) = answering(b"HTTP/1.1 401 Unauthorized\r\n\r\n").await;
+        let (http_port, _) = answering(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        let (queue_port, _) = answering(b"UNKNOWN_COMMAND\r\n").await;
+        for (addr, says) in [
+            (format!("http://{proxy}"), "401 Unauthorized"),
+            (http_port, "give it as http://"),
+            (format!("http://{queue_port}"), "give it as 127.0.0.1:"),
+            ("beanstalk://q:11300".to_string(), "expected host:port"),
+        ] {
+            let (tx, mut rx) = mpsc::channel(4);
+            spawn_poller(0, addr.clone(), Duration::from_millis(1), tx);
+            match rx.recv().await {
+                Some(PollMsg::GaveUp(0, msg)) => assert!(msg.contains(says), "{addr}: {msg}"),
+                _ => panic!("{addr}: polling goes on"),
+            }
+            assert!(rx.recv().await.is_none(), "{addr}: the poller is still there");
+        }
+    }
+
+    /// A server that takes connections and then fails each is tried again
+    /// after a wait, as one that refuses them is, and not in a spin.
+    #[tokio::test]
+    async fn a_server_that_only_hangs_up_is_not_polled_in_a_spin() {
+        for (answer, scheme) in [(&b""[..], ""), (b"HTTP/1.1 503 Service Unavailable\r\n\r\n", "http://")] {
+            let (addr, connections) = answering(answer).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            spawn_poller(0, format!("{scheme}{addr}"), Duration::from_millis(1), tx);
+            assert!(matches!(rx.recv().await, Some(PollMsg::Error(0, _))));
+            let more = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+            assert!(more.is_err(), "tried again at once");
+            assert_eq!(connections.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 
     /// A plain press. `handle_key` is only ever reached for `KeyEventKind::Press`
