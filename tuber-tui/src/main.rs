@@ -1,4 +1,5 @@
 mod app;
+mod buried;
 mod theme;
 mod ui;
 
@@ -10,10 +11,11 @@ use clap::Parser;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tuber_lib::client::TuberClient;
-use tuber_lib::model::Snapshot;
+use tokio::sync::{mpsc, Notify};
+use tuber_lib::client::{BuriedFilter, TuberClient};
+use tuber_lib::model::{BuriedJob, Snapshot};
 
 #[derive(Parser)]
 #[command(name = "tuber-tui", version, about = "TUI dashboard for tuber job queue")]
@@ -96,6 +98,11 @@ enum PollMsg {
     /// An error polling has stopped over.
     GaveUp(usize, String),
     Status { server: usize, msg: String, error: bool },
+    /// What the buried-jobs view asked for, why that failed, or that the
+    /// server can't list jobs at all.
+    Buried(buried::Request, Vec<BuriedJob>),
+    BuriedError(buried::Request, String),
+    NoListJobs(buried::Request),
     /// The system appearance changed, and the terminal is taken to have
     /// followed it.
     Background(theme::Background),
@@ -106,6 +113,7 @@ enum PollMsg {
 enum Command {
     Pause { tube: String, delay: u32 },
     Kick { tube: String, bound: u32 },
+    KickBuried { tube: String, bound: u32, reason: Option<String> },
     Flush { tube: String, scope: FlushScope },
 }
 
@@ -115,6 +123,7 @@ impl Command {
         match self {
             Command::Pause { tube, .. }
             | Command::Kick { tube, .. }
+            | Command::KickBuried { tube, .. }
             | Command::Flush { tube, .. } => tube,
         }
     }
@@ -134,6 +143,9 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     // duration could quit the app.
     if matches!(app.mode, Mode::Prompt { .. }) {
         return handle_prompt_key(app, key);
+    }
+    if app.buried.is_some() {
+        return handle_buried_key(app, key);
     }
 
     match key.code {
@@ -182,6 +194,10 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
             open_prompt(app, PromptKind::Flush);
             Action::None
         }
+        KeyCode::Char('b') => {
+            open_buried(app);
+            Action::None
+        }
         KeyCode::Char('u') => {
             let target = app.selected_tube().map(|t| (t.name.clone(), t.is_paused()));
             match target {
@@ -201,6 +217,59 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         }
         _ => Action::None,
     }
+}
+
+/// How many rows Page Up and Page Down move the buried-jobs view's cursor.
+const PAGE: isize = 10;
+
+/// Open the list of the selected tube's buried jobs.
+fn open_buried(app: &mut App) {
+    match app.selected_tube() {
+        Some(tube) if tube.current_jobs_buried == 0 => {
+            app.set_status(format!("{} has no buried jobs", tube.name), false);
+        }
+        Some(tube) => app.buried = Some(buried::View::new(tube.name.clone())),
+        None => app.set_status(no_tube_reason(app), true),
+    }
+}
+
+/// The keys of the buried-jobs view. The ones that change server work as they
+/// do elsewhere, and close it.
+fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
+    let Some(view) = &mut app.buried else {
+        return Action::None;
+    };
+    match key.code {
+        KeyCode::Char('q') => return Action::Quit,
+        KeyCode::Esc | KeyCode::Char('b') => app.buried = None,
+        KeyCode::Up | KeyCode::Char('k') => view.move_cursor(-1),
+        KeyCode::Down | KeyCode::Char('j') => view.move_cursor(1),
+        KeyCode::PageUp => view.move_cursor(-PAGE),
+        KeyCode::PageDown => view.move_cursor(PAGE),
+        KeyCode::Home => view.move_cursor(isize::MIN),
+        KeyCode::End => view.move_cursor(isize::MAX),
+        KeyCode::Char('r') => {
+            if let Err(why) = view.toggle_reason() {
+                app.set_status(why, false);
+            }
+        }
+        KeyCode::Char('K') => {
+            let tube = view.tube.clone();
+            match app.kickable().map(buried::Kickable::all) {
+                None => app.set_status("No list of jobs to kick yet".to_string(), false),
+                Some(0) => app.set_status("No jobs left to kick".to_string(), false),
+                // Prefilled with all of them, as the tube's own kick is.
+                Some(all) => {
+                    app.mode = Mode::Prompt { kind: PromptKind::KickBuried, tube, buf: all.to_string() };
+                }
+            }
+        }
+        KeyCode::Left | KeyCode::Char('h') => app.cycle_server(-1),
+        KeyCode::Right | KeyCode::Char('l') => app.cycle_server(1),
+        KeyCode::Char(c @ '1'..='9') => app.switch_server(c as usize - '1' as usize),
+        _ => {}
+    }
+    Action::None
 }
 
 /// Why a tube command has nothing to act on. The server's totals row takes the
@@ -247,6 +316,7 @@ fn open_prompt(app: &mut App, kind: PromptKind) {
         // consent for a command with no undo. A tube with jobs but none
         // buried still opens, since `all` may be what is wanted.
         PromptKind::Flush => String::new(),
+        PromptKind::KickBuried => unreachable!("opened from the buried-jobs view, on its own list"),
     };
     app.mode = Mode::Prompt { kind, tube, buf };
 }
@@ -267,7 +337,7 @@ fn handle_prompt_key(app: &mut App, key: KeyEvent) -> Action {
             // Copied out so the borrow of `app.mode` ends before the snapshot
             // is read.
             let (kind, tube, buf) = (*kind, tube.clone(), buf.clone());
-            match prompt_command(kind, &tube, &buf, app.tube_by_name(&tube)) {
+            match prompt_command(app, kind, &tube, &buf) {
                 Some(command) => {
                     app.mode = Mode::Normal;
                     Action::Run(command)
@@ -290,18 +360,14 @@ fn handle_prompt_key(app: &mut App, key: KeyEvent) -> Action {
 }
 
 /// What Enter on a prompt asks the server to do, or `None` when it would ask
-/// for nothing — bad input, or a command whose count is already zero. `stats`
-/// is the prompt's tube in the latest snapshot, `None` once it has vanished.
+/// for nothing — bad input, or a command whose count is already zero, as the
+/// latest snapshot has it.
 ///
 /// Every kind refuses a no-op, the rule `parse_count` already encodes for kick:
 /// Enter on a prompt should always do something, and the hint on screen has
 /// said `= nothing to delete` all along.
-fn prompt_command(
-    kind: PromptKind,
-    tube: &str,
-    buf: &str,
-    stats: Option<&tuber_lib::model::TubeStats>,
-) -> Option<Command> {
+fn prompt_command(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Option<Command> {
+    let stats = app.tube_by_name(tube);
     let tube = tube.to_string();
     match kind {
         PromptKind::Pause => parse_duration(buf).map(|delay| Command::Pause { tube, delay }),
@@ -309,6 +375,11 @@ fn prompt_command(
         PromptKind::Flush => {
             let scope = parse_scope(buf)?;
             (flush_target(scope, stats?) > 0).then_some(Command::Flush { tube, scope })
+        }
+        PromptKind::KickBuried => {
+            let bound = parse_count(buf)?;
+            let reason = app.buried.as_ref()?.reason.clone();
+            (app.kickable()?.all() > 0).then_some(Command::KickBuried { tube, bound, reason })
         }
     }
 }
@@ -334,6 +405,11 @@ async fn run_command(client: &mut TuberClient, command: &Command) -> tuber_lib::
                 plural(kicked as usize)
             ))
         }
+        Command::KickBuried { tube, bound, reason } => {
+            let kicked = client.kick_buried(tube, *bound, reason.as_deref()).await?;
+            let why = reason.as_ref().map(|reason| format!(" buried for {reason}")).unwrap_or_default();
+            Ok(format!("{tube}: kicked {kicked} job{}{why}", plural(kicked as usize)))
+        }
         // Both flushes name their tube in the command, so neither needs a
         // `use`. A server without the extension answers UNKNOWN_COMMAND, which
         // the client raises as an error and `spawn_command` shows in red.
@@ -352,12 +428,13 @@ async fn run_command(client: &mut TuberClient, command: &Command) -> tuber_lib::
 
 /// Issue a command to server `server` on its own short-lived connection, then
 /// refresh from the same connection so the result shows immediately instead of
-/// waiting out the poll interval.
-fn spawn_command(server: usize, addr: String, command: Command, tx: mpsc::Sender<PollMsg>) {
+/// waiting out the poll interval. `done` is told too, for the buried-jobs view.
+fn spawn_command(server: usize, addr: String, command: Command, done: Arc<Notify>, tx: mpsc::Sender<PollMsg>) {
     tokio::spawn(async move {
         let result: tuber_lib::Result<(String, Snapshot)> = async {
             let mut client = TuberClient::connect(&addr).await?;
             let msg = run_command(&mut client, &command).await?;
+            done.notify_one();
             Ok((msg, client.fetch_snapshot().await?))
         }
         .await;
@@ -413,6 +490,67 @@ fn spawn_poller(server: usize, addr: String, interval: Duration, tx: mpsc::Sende
             }
         }
     });
+}
+
+/// The least time between one list of buried jobs and the next. Tuber searches
+/// every buried job for a reason that few have, and serves nobody else
+/// meanwhile: 8 ms with 200,000 buried.
+const BURIED_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Keeps the buried-jobs view's list up to date until it's dropped.
+struct BuriedWatcher {
+    request: buried::Request,
+    task: tokio::task::AbortHandle,
+}
+
+impl Drop for BuriedWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Ask the server at `addr` for `request` every `interval`, and whenever
+/// `refresh` says a command has just changed things.
+fn spawn_buried_watcher(
+    request: buried::Request,
+    addr: String,
+    interval: Duration,
+    refresh: Arc<Notify>,
+    tx: mpsc::Sender<PollMsg>,
+) -> BuriedWatcher {
+    let wanted = request.clone();
+    let task = tokio::spawn(async move {
+        let filter = BuriedFilter { reason: wanted.reason.as_deref(), ..Default::default() };
+        loop {
+            let err = match TuberClient::connect(&addr).await {
+                Ok(mut client) => loop {
+                    match client.list_buried(&wanted.tube, &filter).await {
+                        Ok(jobs) => {
+                            if tx.send(PollMsg::Buried(wanted.clone(), jobs)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => break e,
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = refresh.notified() => {}
+                    }
+                },
+                Err(e) => e,
+            };
+            let unknown = matches!(err, tuber_lib::Error::UnknownCommand);
+            let report = match unknown {
+                true => PollMsg::NoListJobs(wanted.clone()),
+                false => PollMsg::BuriedError(wanted.clone(), err.to_string()),
+            };
+            if tx.send(report).await.is_err() || unknown || err.will_persist() {
+                return;
+            }
+            tokio::time::sleep(RETRY_DELAY).await;
+        }
+    });
+    BuriedWatcher { request, task: task.abort_handle() }
 }
 
 /// Watch the system appearance, and report each change from `current`.
@@ -483,6 +621,8 @@ async fn run(
     let mut app = App::new(addrs);
     app.background = background;
     let mut event_stream = EventStream::new();
+    let command_done = Arc::new(Notify::new());
+    let mut buried_watcher: Option<BuriedWatcher> = None;
 
     // Initial render
     terminal.draw(|f| ui::render(f, &app))?;
@@ -495,6 +635,9 @@ async fn run(
                     PollMsg::Error(server, e) => app.set_error(server, e),
                     PollMsg::GaveUp(server, e) => app.give_up(server, e),
                     PollMsg::Status { server, msg, error } => app.set_status_for(server, msg, error),
+                    PollMsg::Buried(request, jobs) => app.set_buried(&request, jobs),
+                    PollMsg::BuriedError(request, e) => app.set_buried_error(&request, e),
+                    PollMsg::NoListJobs(request) => app.refuse_buried(&request),
                     PollMsg::Background(background) => app.background = background,
                 }
                 terminal.draw(|f| ui::render(f, &app))?;
@@ -514,6 +657,7 @@ async fn run(
                                 app.active,
                                 app.server().addr.clone(),
                                 command,
+                                command_done.clone(),
                                 tx.clone(),
                             ),
                             Action::None => {}
@@ -529,6 +673,16 @@ async fn run(
                     terminal.draw(|f| ui::render(f, &app))?;
                 }
             }
+        }
+
+        // Watch the list that's on screen, and no other.
+        let wanted = app.buried_request();
+        if buried_watcher.as_ref().map(|w| &w.request) != wanted.as_ref() {
+            buried_watcher = wanted.map(|request| {
+                let addr = app.servers[request.server].addr.clone();
+                let every = interval.max(BURIED_INTERVAL);
+                spawn_buried_watcher(request, addr, every, command_done.clone(), tx.clone())
+            });
         }
     }
 
@@ -882,5 +1036,173 @@ mod tests {
         press(&mut app, KeyCode::Char('f'));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
         assert!(prompt(&app).is_none());
+    }
+
+    fn buried_job(id: u64, reason: &str) -> BuriedJob {
+        BuriedJob::from_line(&format!("{id} tube=q buried-at=2026-12-15T14:03:11Z bury-reason={reason}")).unwrap()
+    }
+
+    /// The buried-jobs view open on `q`, listing three jobs, two of them
+    /// buried for `KeyError`.
+    fn app_on_buried() -> App {
+        let mut app = app_on_tube();
+        assert_eq!(press(&mut app, KeyCode::Char('b')), Action::None);
+        let request = app.buried_request().expect("b opened no view");
+        assert_eq!((request.server, request.tube.as_str(), &request.reason), (0, "q", &None));
+        app.set_buried(&request, vec![buried_job(1, "KeyError"), buried_job(2, "Timeout"), buried_job(3, "KeyError")]);
+        app
+    }
+
+    #[test]
+    fn b_opens_the_buried_jobs_of_a_tube_that_has_some() {
+        let mut app = app_on_buried();
+        press(&mut app, KeyCode::Esc);
+        assert!(app.buried.is_none(), "Esc left it open");
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.buried.is_none(), "b left it open");
+
+        app.server_mut().selected = Some(Selection::Server);
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.buried.is_none() && status(&app).1, "the server row has no jobs of its own");
+
+        let mut app = app_with(vec![tube("q", 5, 0, 0, 0)]);
+        press(&mut app, KeyCode::Char('b'));
+        assert!(app.buried.is_none());
+        assert_eq!(status(&app), ("q has no buried jobs".to_string(), false));
+    }
+
+    /// What's listed is what's kicked: all the tube's buried jobs, or once the
+    /// list is narrowed, only those with its reason.
+    #[test]
+    fn a_kick_from_the_buried_jobs_takes_what_is_listed() {
+        let kick = |app: &mut App| {
+            press(app, KeyCode::Char('K'));
+            assert_eq!(prompt(app).expect("no prompt").0, PromptKind::KickBuried);
+            press(app, KeyCode::Enter)
+        };
+        let mut app = app_on_buried();
+        let all = Command::KickBuried { tube: "q".to_string(), bound: 3, reason: None };
+        assert_eq!(kick(&mut app), Action::Run(all));
+
+        press(&mut app, KeyCode::Char('r'));
+        let same = Command::KickBuried { tube: "q".to_string(), bound: 2, reason: Some("KeyError".to_string()) };
+        assert_eq!(kick(&mut app), Action::Run(same));
+        assert!(app.buried.is_some(), "the view closed, so there's no seeing what's left");
+
+        // Esc closes the prompt first, and the view after.
+        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Esc);
+        assert!(prompt(&app).is_none() && app.buried.is_some());
+    }
+
+    /// With nothing listed there's nothing to count, so nothing to ask.
+    #[test]
+    fn there_is_no_kicking_a_list_that_is_empty_or_not_here_yet() {
+        let mut app = app_on_buried();
+        let request = app.buried_request().unwrap();
+        press(&mut app, KeyCode::Char('K'));
+        app.set_buried(&request, Vec::new());
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None, "they went while the prompt was open");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('K'));
+        assert!(prompt(&app).is_none());
+
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('b'));
+        press(&mut app, KeyCode::Char('K'));
+        assert!(prompt(&app).is_none(), "nothing is listed yet");
+    }
+
+    /// The keys that act on a tube are for the list of them, where there's a
+    /// cursor to say which.
+    #[test]
+    fn the_buried_jobs_have_their_own_keys() {
+        let mut app = app_on_buried();
+        for key in ['f', 'p', 'u', 's', 'e'] {
+            assert_eq!(press(&mut app, KeyCode::Char(key)), Action::None);
+            assert!(prompt(&app).is_none() && app.buried.is_some(), "{key}");
+        }
+        assert!(app.hide_empty && app.sort == app::SortMode::Name);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.buried.as_ref().unwrap().selected_job().unwrap().id, 2);
+        assert_eq!(app.server().selected, Some(Selection::Tube("q".to_string())), "the tubes' cursor moved");
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
+    }
+
+    /// The view is of one server's tube, so it doesn't follow to another.
+    #[test]
+    fn switching_server_closes_the_buried_jobs() {
+        for key in [KeyCode::Right, KeyCode::Char('2')] {
+            let mut app = two_servers();
+            press(&mut app, KeyCode::Char('b'));
+            assert!(app.buried.is_some());
+            press(&mut app, KeyCode::Char('1'));
+            assert!(app.buried.is_some(), "it was already on 1");
+            press(&mut app, key);
+            assert!(app.active == 1 && app.buried.is_none(), "{key:?}");
+        }
+    }
+
+    /// Answers each command on each connection with `reply`, and reports it.
+    async fn listing(reply: &'static str) -> (String, mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (sent, received) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let _ = sent.send(line.trim_end().to_string());
+                        line.clear();
+                        let _ = stream.write_all(reply.as_bytes()).await;
+                    }
+                    let _ = sent.send("hung up".to_string());
+                });
+            }
+        });
+        (addr, received)
+    }
+
+    /// The list is asked for at once, and again when a command has changed
+    /// things rather than when the interval is up. The asking ends with the
+    /// view.
+    #[tokio::test]
+    async fn the_list_is_refreshed_after_a_command_and_stops_with_the_view() {
+        let (addr, mut sent) = listing("OK 20\r\n---\n- 42 tube=emails\r\n").await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let refresh = Arc::new(Notify::new());
+        let request = buried::Request { server: 0, tube: "emails".to_string(), reason: Some("KeyError".to_string()) };
+        let watcher = spawn_buried_watcher(request.clone(), addr, Duration::from_secs(3600), refresh.clone(), tx);
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(PollMsg::Buried(answered, jobs))) => assert_eq!((answered, jobs[0].id), (request.clone(), 42)),
+                _ => panic!("no list"),
+            }
+            assert_eq!(sent.recv().await.unwrap(), "list-jobs emails buried reason=KeyError");
+            refresh.notify_one();
+        }
+        assert!(rx.recv().await.is_some());
+        assert_eq!(sent.recv().await.unwrap(), "list-jobs emails buried reason=KeyError");
+        drop(watcher);
+        assert_eq!(sent.recv().await.unwrap(), "hung up");
+        assert!(rx.recv().await.is_none(), "still asking");
+    }
+
+    /// An older tuber, or beanstalkd, won't have it the next time either.
+    #[tokio::test]
+    async fn a_server_that_cannot_list_jobs_is_asked_once() {
+        let (addr, mut sent) = listing("UNKNOWN_COMMAND\r\n").await;
+        let (tx, mut rx) = mpsc::channel(4);
+        let request = buried::Request { server: 0, tube: "emails".to_string(), reason: None };
+        let _watcher = spawn_buried_watcher(request.clone(), addr, Duration::from_millis(1), Arc::default(), tx);
+        assert!(matches!(rx.recv().await, Some(PollMsg::NoListJobs(refused)) if refused == request));
+        assert!(rx.recv().await.is_none(), "still asking");
+        assert_eq!(sent.recv().await.unwrap(), "list-jobs emails buried");
+        assert_eq!(sent.recv().await.unwrap(), "hung up");
     }
 }

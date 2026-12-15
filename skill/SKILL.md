@@ -85,6 +85,13 @@ tuber-cli peek-ready --tube series
 tuber-cli peek-buried --tube series
 tuber-cli peek-delayed --tube series
 
+# All of a tube's buried jobs: id, buried_at, bury_reason, counts, oldest first
+# (tuber 0.31.0). Start here when jobs have failed. Up to 1000 at once: for the
+# next page, pass the last buried_at as --after, until a page is empty.
+tuber-cli list-jobs series buried
+tuber-cli list-jobs series buried --reason Net::ReadTimeout --limit 20
+tuber-cli list-jobs series buried | jq -r '.[].bury_reason' | sort | uniq -c   # count by reason
+
 # Job statistics (state, pri, age, TTR, reserves, timeouts, etc.)
 tuber-cli stats-job 42
 
@@ -247,6 +254,10 @@ tuber-cli kick 10 --tube emails
 # Kick one specific job
 tuber-cli kick-job 42
 
+# Kick only buried jobs, never delayed ones, oldest first (tuber 0.31.0; count
+# defaults to 1). With --reason, only those buried for exactly that.
+tuber-cli kick-buried emails 1000 --reason Net::ReadTimeout
+
 # Reserve -- see the trap below: these hand the job straight back on exit
 tuber-cli reserve --tube emails --timeout 5      # exits 4 with TIMED_OUT if empty
 tuber-cli reserve-batch 10 --tube emails --timeout 5   # {"jobs": [], "reserved": 0} if empty
@@ -306,7 +317,8 @@ tuber-cli stats-schedule splat rollup     # spec, tags, next_fire..next_fire_3, 
 **An entry that "fires" but nothing runs** shows `last=INSERTED <id> BURIED`
 and a non-zero `buried-streak` (`buried_streak` in `tuber-cli stats-schedule`): it has an `idp:` key, and the job from an
 earlier fire is buried, so every fire dedups against it and queues nothing.
-Find the job with `tuber-cli peek-buried --tube <tube>` (or `stats-job <id>`),
+Find the job with `tuber-cli list-jobs <tube> buried` (tuber 0.31.0; before
+that, `peek-buried --tube <tube>`, which shows only the oldest),
 fix the cause, and `tuber-cli kick-job <id>` or delete it; the next fire
 queues again.
 
@@ -399,7 +411,7 @@ timeout 300 tuber work -t thumbs  # bounded run: work for 5 minutes, then stop c
 | The command… | The job is… |
 | --- | --- |
 | exits 0 | deleted |
-| exits non-zero | buried (look with `peek-buried`, retry with `kick`) |
+| exits non-zero | buried, for the reason `exit-<code>`, or `signal-<n>` if a signal killed it (look with `list-jobs`, retry with `kick-buried`; before tuber 0.31.0, `peek-buried` and `kick`, and no reason) |
 | is still running | touched every ttr/2, so long commands keep their reservation |
 | is running when the worker gets SIGINT/SIGTERM | killed, and the job released to ready |
 
@@ -486,7 +498,7 @@ These have no working `tuber-cli` equivalent by design (see the trap above):
 
 ```bash
 # Bury a job this connection reserved
-bury <id> <pri>\r\n                   # BURIED | NOT_FOUND
+bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND | BAD_FORMAT (no reasons before tuber 0.31.0)
 
 # Release a reserved job back to ready (or delayed)
 release <id> <pri> <delay>\r\n        # RELEASED | BURIED | NOT_FOUND
@@ -503,7 +515,7 @@ touch-all\r\n                         # TOUCHED_ALL <n>
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
-reserve-mode fifo|weighted|weighted-fair\r\n  # USING <mode> | BAD_FORMAT
+reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> before tuber 0.31.0) | BAD_FORMAT
 
 # This connection's state
 peek-reserved\r\n                     # FOUND <id> <bytes> | NOT_FOUND

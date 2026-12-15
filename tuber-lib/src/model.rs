@@ -474,6 +474,71 @@ impl TubeStats {
     }
 }
 
+/// A buried job, as `list-jobs` gives it (tuber 0.31.0): its stats, and when
+/// and why it was buried. Not its body, which `peek` gives.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BuriedJob {
+    pub id: u64,
+    pub tube: String,
+    /// When it was buried, in RFC 3339 and UTC:
+    /// `2026-12-15T14:03:11.482019553Z`. No two jobs have the same, so it's
+    /// also a place in the list: see [`BuriedFilter::after`].
+    ///
+    /// [`BuriedFilter::after`]: crate::BuriedFilter::after
+    pub buried_at: String,
+    /// The reason the bury gave, or tuber's own (`timeout`, `disconnect`).
+    pub bury_reason: Option<String>,
+    pub pri: u64,
+    /// Seconds since it was put, not since it was buried.
+    pub age: u64,
+    pub delay: u64,
+    pub ttr: u64,
+    pub reserves: u64,
+    pub timeouts: u64,
+    pub disconnects: u64,
+    pub releases: u64,
+    pub buries: u64,
+    pub kicks: u64,
+    /// Everything else the server sent: `loss_streak`, and the tags it was put
+    /// with, such as `group`. See [`StatValue`].
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub other: BTreeMap<String, StatValue>,
+}
+
+impl BuriedJob {
+    /// Parse a line of the list: `42 tube=emails pri=100 …`. `None` if it
+    /// doesn't start with a job's id.
+    pub fn from_line(line: &str) -> Option<Self> {
+        let (id, fields) = line.split_once(' ').unwrap_or((line, ""));
+        let id = id.parse().ok()?;
+        let mut m = Fields::words(fields);
+        // Names, even if they're all digits. Nothing in the line says so, as
+        // it isn't quoted as it is in `stats-job`.
+        let tags: Vec<_> = ["idempotency-key", "group", "after-group", "concurrency-key", "rate-key"]
+            .into_iter()
+            .filter_map(|key| Some((key.replace('-', "_"), StatValue::Text(m.take(key)?.to_string()))))
+            .collect();
+        Some(Self {
+            id,
+            tube: m.str("tube"),
+            buried_at: m.str("buried-at"),
+            bury_reason: m.take("bury-reason").map(str::to_string),
+            pri: m.u64("pri"),
+            age: m.u64("age"),
+            delay: m.u64("delay"),
+            ttr: m.u64("ttr"),
+            reserves: m.u64("reserves"),
+            timeouts: m.u64("timeouts"),
+            disconnects: m.u64("disconnects"),
+            releases: m.u64("releases"),
+            buries: m.u64("buries"),
+            kicks: m.u64("kicks"),
+            other: m.rest().into_iter().chain(tags).collect(),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(dead_code)]
@@ -747,6 +812,29 @@ queue-time-samples: 28089
 
         let renamed = TubeStats::from_yaml(&yaml.replace("total-idp-dedups-", "total-deduped-"));
         assert_eq!(format!("{renamed:?}"), format!("{t:?}"));
+    }
+
+    /// Fields are found by name, since they come in no fixed order, and one
+    /// that isn't known is kept.
+    #[test]
+    fn a_buried_jobs_line_is_read_by_name() {
+        let job = BuriedJob::from_line(
+            "42 tube=emails pri=100 delay=0 ttr=120 age=9120 bury-reason=Net::ReadTimeout \
+             buried-at=2026-12-15T14:03:11.482019553Z reserves=3 timeouts=0 disconnects=1 \
+             loss-streak=0 releases=2 buries=1 kicks=0 group=2026 new=a=b",
+        )
+        .unwrap();
+        assert_eq!((job.id, job.tube.as_str(), job.pri, job.age, job.ttr), (42, "emails", 100, 9120, 120));
+        assert_eq!(job.buried_at, "2026-12-15T14:03:11.482019553Z");
+        assert_eq!(job.bury_reason.as_deref(), Some("Net::ReadTimeout"));
+        assert_eq!((job.reserves, job.disconnects, job.releases, job.buries), (3, 1, 2, 1));
+        assert_eq!(job.other["loss_streak"], StatValue::Int(0));
+        assert_eq!(job.other["group"], StatValue::Text("2026".into()), "a name, not a number");
+        assert_eq!(job.other["new"], StatValue::Text("a=b".into()), "split at the first =");
+
+        let bare = BuriedJob::from_line("57 tube=emails buried-at=2026-12-15T14:05:40Z").unwrap();
+        assert_eq!((bare.id, bare.bury_reason), (57, None));
+        assert_eq!(BuriedJob::from_line("emails"), None);
     }
 
     /// `running` until tuber gave it the name the other stats have.

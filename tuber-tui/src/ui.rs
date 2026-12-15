@@ -1,3 +1,4 @@
+use crate::buried;
 use crate::app::{
     flush_plan, format_secs, kick_plan, kick_target, parse_count, parse_duration, parse_scope,
     plural, App, Mode, PromptKind, Selection, Server, ServerRates,
@@ -65,7 +66,7 @@ const DARK_BAND: Style = Style::new()
 const LIGHT_BAND: Style = Style::new().bg(Color::Rgb(214, 222, 236));
 
 /// The band for the selected row, given what the terminal is.
-fn band(background: Background) -> Style {
+pub(crate) fn band(background: Background) -> Style {
     match background {
         Background::Dark => DARK_BAND,
         Background::Light => LIGHT_BAND,
@@ -241,6 +242,20 @@ pub fn render(frame: &mut Frame, app: &App) {
     let top_lines = top_bar_lines(app);
     let top_height = (top_lines.len() + 2) as u16;
 
+    // In place of the tubes and the pane, which describe the list of tubes.
+    if let Some(view) = &app.buried {
+        let [top, body, keys] = Layout::vertical([
+            Constraint::Length(top_height),
+            Constraint::Min(0),
+            Constraint::Length(KEY_ROW),
+        ])
+        .areas(area);
+        render_top_bar(frame, app, top, top_lines);
+        buried::render(frame, app, view, body);
+        render_key_row(frame, app, keys, 0);
+        return;
+    }
+
     // Computed once per frame and passed down. Recomputing it in each panel
     // would re-filter and re-sort, and would make the chart and the detail pane
     // agree on what is selected only by coincidence rather than by construction.
@@ -318,14 +333,17 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
                 };
                 Line::from(vec![Span::styled(format!(" {whose}{}", status.msg), style)])
             }
-            None => key_hints(
-                app.sort.label(),
-                hidden,
-                app.hide_empty,
-                app.selected_tube().is_some(),
-                app.servers.len() > 1,
-                area.width,
-            ),
+            None => match &app.buried {
+                Some(view) => buried::key_hints(view, area.width),
+                None => key_hints(
+                    app.sort.label(),
+                    hidden,
+                    app.hide_empty,
+                    app.selected_tube().map(|tube| tube.current_jobs_buried > 0),
+                    app.servers.len() > 1,
+                    area.width,
+                ),
+            },
         },
     };
     frame.render_widget(Paragraph::new(vec![line]), area);
@@ -333,7 +351,8 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
 
 /// One key hint: the key, what it does, and what is left of that when the row
 /// is short of room.
-struct Hint {
+#[derive(Clone)]
+pub(crate) struct Hint {
     key: &'static str,
     /// Dimmed, except for any state it reports, which is in the normal colour —
     /// the same dim-label, plain-value idiom as [`labelled`].
@@ -344,72 +363,82 @@ struct Hint {
     optional: bool,
 }
 
-/// The key hints, in the widest form that fits `width`.
+impl Hint {
+    /// A key that needs no label.
+    pub(crate) fn key(key: &'static str) -> Self {
+        Self { key, label: Vec::new(), terse: Vec::new(), optional: false }
+    }
+}
+
+fn dim(text: &str) -> Span<'static> {
+    Span::styled(text.to_string(), Style::default().fg(Color::DarkGray))
+}
+
+/// A key and what it does.
+pub(crate) fn hint(key: &'static str, label: &str, optional: bool) -> Hint {
+    Hint { label: vec![dim(label)], optional, ..Hint::key(key) }
+}
+
+/// The key hints for the list of tubes, in the widest form that fits `width`.
 ///
-/// Only the keys that do something where the cursor is: off a tube, `p`, `u`,
-/// `K` and `f` can only answer that there is no tube, so they are left out; and
-/// `←→` only when `servers` says there is more than one to switch between.
+/// Only the keys that do something where the cursor is: off a tube (`tube` is
+/// `None`), `p`, `u`, `K` and `f` can only answer that there is no tube, so they
+/// are left out; `b` only on a tube that has buried jobs, which is what `tube`
+/// says; and `←→` only when `servers` says there is more than one to switch
+/// between.
 ///
 /// The sort and the hidden count ride on the keys that change them. They were
 /// the chart's title, whose row this one replaces, so the footer costs the
 /// layout nothing.
-///
-/// Letting ratatui chop the row mid-word would lose a whole key rather than the
-/// least important one, so hints are dropped deliberately instead: `u` first,
-/// since a paused tube already wears a badge; then the labels, keeping the
-/// state; then the state.
 fn key_hints(
     sort: &str,
     hidden: usize,
     hide_empty: bool,
-    tube_actions: bool,
+    tube: Option<bool>,
     servers: bool,
     width: u16,
 ) -> Line<'static> {
-    let dim = |text: &str| Span::styled(text.to_string(), Style::default().fg(Color::DarkGray));
-    let hint = |key, label: &str, optional| Hint {
-        key,
-        label: vec![dim(label)],
-        terse: Vec::new(),
-        optional,
-    };
-
-    let mut hints = vec![Hint {
-        key: "\u{2191}\u{2193}",
-        label: Vec::new(),
-        terse: Vec::new(),
-        optional: false,
-    }];
+    let mut hints = vec![Hint::key("\u{2191}\u{2193}")];
     // Only with somewhere to switch to. The number keys go unmentioned: the
     // server list numbers its servers, which says it for them.
     if servers {
         hints.push(hint("\u{2190}\u{2192}", " server", false));
     }
-    if tube_actions {
+    if let Some(buried) = tube {
         hints.push(hint("p", " pause", false));
         hints.push(hint("u", " unpause", true));
         hints.push(hint("K", " kick", false));
         hints.push(hint("f", " flush", false));
+        if buried {
+            hints.push(hint("b", " buried", false));
+        }
     }
     hints.push(Hint {
-        key: "s",
         label: vec![dim(" sort: "), Span::raw(sort.to_string())],
         terse: vec![Span::raw(format!(" {sort}"))],
-        optional: false,
+        ..Hint::key("s")
     });
     // Says what the key will do next, not what state we are in.
     hints.push(match (hide_empty, hidden) {
         (false, _) => hint("e", " hide empty", false),
         (true, 0) => hint("e", " show empty", false),
         (true, n) => Hint {
-            key: "e",
             label: vec![dim(" show "), Span::raw(n.to_string()), dim(" empty")],
             terse: vec![Span::raw(format!(" {n} hidden"))],
-            optional: false,
+            ..Hint::key("e")
         },
     });
     hints.push(hint("q", " quit", false));
+    fit_hints(&hints, width)
+}
 
+/// `hints` as a line, in the widest form that fits `width`.
+///
+/// Letting ratatui chop the row mid-word would lose a whole key rather than the
+/// least important one, so hints are dropped deliberately instead: `u` first,
+/// since a paused tube already wears a badge; then the labels, keeping the
+/// state; then the state.
+pub(crate) fn fit_hints(hints: &[Hint], width: u16) -> Line<'static> {
     // (labels, terse state, optional hints), widest first.
     let forms = [(true, false, true), (true, false, false), (false, true, false), (false, false, false)];
     let render = |&(labels, terse, optional): &(bool, bool, bool)| -> Vec<Span<'static>> {
@@ -440,7 +469,7 @@ fn key_hints(
 fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'static> {
     let (badge, badge_bg, ask) = match kind {
         PromptKind::Pause => (" Pause ", Color::Yellow, "for"),
-        PromptKind::Kick => (" Kick ", Color::Cyan, "up to"),
+        PromptKind::Kick | PromptKind::KickBuried => (" Kick ", Color::Cyan, "up to"),
         // Red, alone among the three: this is the one prompt whose Enter
         // destroys jobs, and there is no undo for it.
         PromptKind::Flush => (" Flush ", Color::Red, "delete"),
@@ -487,6 +516,17 @@ fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'stat
                     (format!("  how many, of {available} {state}"), Color::DarkGray)
                 }
                 None => ("  not a job count".to_string(), Color::Red),
+            }
+        }
+        // What's listed: the heading above the list says the same count.
+        PromptKind::KickBuried => {
+            let reason = app.buried.as_ref().and_then(|view| view.reason.as_deref());
+            match (parse_count(buf), app.kickable()) {
+                (Some(n), Some(kickable)) => {
+                    (format!("  = {}", buried::kick_plan(n, kickable, reason)), Color::DarkGray)
+                }
+                (None, _) if !buf.is_empty() => ("  not a job count".to_string(), Color::Red),
+                _ => ("  how many".to_string(), Color::DarkGray),
             }
         }
         // Live from the snapshot for the same reason as kick, and doubly worth
@@ -1242,7 +1282,7 @@ fn row_prefix(
 /// only under its text, though, so the row is padded out to the chart's width:
 /// a band that stopped at the last column would leave the eye short of the
 /// pause badge, and ragged from one row to the next.
-fn row_line(mut spans: Vec<Span<'static>>, band: Option<Style>, width: usize) -> Line<'static> {
+pub(crate) fn row_line(mut spans: Vec<Span<'static>>, band: Option<Style>, width: usize) -> Line<'static> {
     let Some(band) = band else {
         return Line::from(spans);
     };
@@ -1493,7 +1533,7 @@ impl DetailLine {
 /// Dropping them is the point: a fragment is omitted by building it empty, so
 /// callers can list every field they might show without also having to work out
 /// which separators survive.
-fn join_with(sep: &str, parts: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
+pub(crate) fn join_with(sep: &str, parts: Vec<Vec<Span<'static>>>) -> Vec<Span<'static>> {
     let mut out: Vec<Span<'static>> = Vec::new();
     for part in parts.into_iter().filter(|p| !p.is_empty()) {
         if !out.is_empty() {
@@ -2225,8 +2265,9 @@ fn truncate_name(name: &str, max_len: usize) -> &str {
 
 /// A name clipped to `max_len` display columns as [`truncate_name`] does, with
 /// an ellipsis to show for it.
-fn elided(name: &str, max_len: usize) -> String {
+pub(crate) fn elided(name: &str, max_len: usize) -> String {
     match name.chars().count() > max_len {
+        true if max_len == 0 => String::new(),
         true => format!("{}\u{2026}", truncate_name(name, max_len - 1)),
         false => name.to_string(),
     }
@@ -2276,7 +2317,7 @@ fn format_duration(seconds: f64) -> String {
 /// the tier below rounds to one decimal: on a boundary of 1_000_000 the value
 /// 999_999 stays in the K tier and formats as "1000.0K", seven columns wide,
 /// which knocks every column after it out of line.
-fn format_number(n: u64) -> String {
+pub(crate) fn format_number(n: u64) -> String {
     let (divisor, unit) = match n {
         // Past a thousand trillion jobs the exact figure is noise, and the field
         // it would need is not worth widening every column for.
@@ -2306,7 +2347,7 @@ mod tests {
     /// The key row as plain text.
     /// The key row as plain text, watching one server.
     fn hints_text(sort: &str, hidden: usize, hide_empty: bool, tube: bool, width: u16) -> String {
-        line_text(&key_hints(sort, hidden, hide_empty, tube, false, width))
+        line_text(&key_hints(sort, hidden, hide_empty, tube.then_some(false), false, width))
     }
 
     fn line_text(line: &Line) -> String {
@@ -2320,16 +2361,16 @@ mod tests {
     fn the_key_row_never_overflows_the_frame() {
         // The barest form is the keys alone; below that there is nothing left
         // to drop.
-        let barest = line_text(&key_hints("name", 0, true, true, true, 0)).chars().count();
+        let barest = line_text(&key_hints("name", 0, true, Some(true), true, 0)).chars().count();
         for width in 1..=120u16 {
             for sort in ["name", "size"] {
                 for hidden in [0, 11, 1234] {
-                    for tube in [true, false] {
+                    for tube in [None, Some(false), Some(true)] {
                         for servers in [true, false] {
                             let row = line_text(&key_hints(sort, hidden, true, tube, servers, width));
                             assert!(
                                 row.chars().count() <= width as usize || (width as usize) < barest,
-                                "width {width} hidden {hidden} tube {tube} servers {servers} -> {row:?}"
+                                "width {width} hidden {hidden} tube {tube:?} servers {servers} -> {row:?}"
                             );
                         }
                     }
@@ -2368,6 +2409,17 @@ mod tests {
         assert!(row.contains("q quit"), "{row:?}");
     }
 
+    /// `b` is offered where there's a list for it to open, at the cost of
+    /// `unpause` on an 80-column line.
+    #[test]
+    fn buried_jobs_are_offered_on_a_tube_that_has_some() {
+        let row = |tube, width| line_text(&key_hints("name", 11, true, tube, false, width));
+        assert!(row(Some(true), 80).contains("f flush  b buried  s sort: name  e show 11 empty  q quit"));
+        assert!(row(Some(true), 120).contains("u unpause"));
+        assert!(!row(Some(false), 120).contains("buried"));
+        assert!(!row(None, 120).contains("buried"));
+    }
+
     /// `e` says what it will do next, not what state the list is in.
     #[test]
     fn the_empty_toggle_names_what_it_will_do() {
@@ -2380,7 +2432,7 @@ mod tests {
     /// reads on a light theme and a dark one alike.
     #[test]
     fn keys_are_bold_and_labels_dim() {
-        let line = key_hints("name", 2, true, true, false, 120);
+        let line = key_hints("name", 2, true, Some(false), false, 120);
         let key = line.spans.iter().find(|s| s.content == "K").expect("no K");
         assert!(key.style.add_modifier.contains(Modifier::BOLD));
         assert_eq!(key.style.fg, None, "the key keeps the theme's own colour");
@@ -3704,9 +3756,9 @@ mod tests {
     /// `u`, not a key with no badge to stand in for it.
     #[test]
     fn the_key_row_offers_switching_only_with_servers_to_switch_to() {
-        let one = line_text(&key_hints("name", 11, true, true, false, 120));
+        let one = line_text(&key_hints("name", 11, true, Some(false), false, 120));
         assert!(!one.contains("server"), "{one:?}");
-        let several = line_text(&key_hints("name", 11, true, true, true, 80));
+        let several = line_text(&key_hints("name", 11, true, Some(false), true, 80));
         for hint in ["\u{2190}\u{2192} server", "K kick", "f flush", "e show 11 empty", "q quit"] {
             assert!(several.contains(hint), "{hint:?} missing from {several:?}");
         }

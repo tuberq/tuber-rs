@@ -20,6 +20,20 @@ pub fn check_name(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check a reason for burying a job: what a name can hold, and colons, though
+/// not one at the end, so an exception's class fits (`Net::ReadTimeout`). It's
+/// a name, not a message.
+///
+/// As with [`check_name`], every method that sends one checks it first.
+pub fn check_reason(reason: &str) -> Result<()> {
+    if reason.ends_with(':') || !is_valid_name(&reason.replace(':', "_")) {
+        return Err(Error::InvalidInput(format!(
+            "invalid reason {reason:?}: it's one word, such as Net::ReadTimeout, not a message"
+        )));
+    }
+    Ok(())
+}
+
 fn is_valid_name(name: &str) -> bool {
     let valid_byte = |b: u8| b.is_ascii_alphanumeric() || b"-+/;.$_()".contains(&b);
     !name.is_empty() && name.len() <= MAX_NAME_LEN && !name.starts_with('-') && name.bytes().all(valid_byte)
@@ -116,7 +130,19 @@ pub mod tag {
 
 #[cfg(test)]
 mod tests {
+    use super::check_reason;
     use crate::tag;
+
+    /// As tuber's parse_reason has it.
+    #[test]
+    fn a_reason_is_a_name_that_may_hold_colons() {
+        for ok in ["Net::ReadTimeout", "KeyError", "exit-3", ":a", &"x".repeat(200)] {
+            assert!(check_reason(ok).is_ok(), "{ok:?}");
+        }
+        for bad in ["", "timed out", "-x", "Net::", ":", "a\r\nb", "caf\u{e9}", &"x".repeat(201)] {
+            assert!(check_reason(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn tags_are_built_as_tuber_reads_them() {
