@@ -377,12 +377,15 @@ pub struct TubeStats {
     /// state, so nothing was queued. A dedup against a **buried** job is the
     /// one to watch: nothing runs until that job is kicked, so a recurring
     /// put that keeps hitting it drops its work every time.
-    pub total_idp_dedups_ready: u64,
-    pub total_idp_dedups_reserved: u64,
-    pub total_idp_dedups_delayed: u64,
-    pub total_idp_dedups_buried: u64,
+    ///
+    /// tuber 0.30.0 and others before the change call these
+    /// `total-idp-dedups-<state>`. Either name is read.
+    pub total_deduped_ready: u64,
+    pub total_deduped_reserved: u64,
+    pub total_deduped_delayed: u64,
+    pub total_deduped_buried: u64,
     /// Dedups against a cooldown tombstone (`idp:<key>:<ttl>`, job deleted).
-    pub total_idp_dedups_deleted: u64,
+    pub total_deduped_deleted: u64,
     /// Everything else the server sent. See [`StatValue`].
     #[cfg_attr(feature = "serde", serde(flatten))]
     pub other: BTreeMap<String, StatValue>,
@@ -461,11 +464,11 @@ impl TubeStats {
             queue_time_max: m.f64("queue-time-max"),
             queue_time_samples: m.u64("queue-time-samples"),
             cmd_delete: m.u64("cmd-delete"),
-            total_idp_dedups_ready: m.u64("total-idp-dedups-ready"),
-            total_idp_dedups_reserved: m.u64("total-idp-dedups-reserved"),
-            total_idp_dedups_delayed: m.u64("total-idp-dedups-delayed"),
-            total_idp_dedups_buried: m.u64("total-idp-dedups-buried"),
-            total_idp_dedups_deleted: m.u64("total-idp-dedups-deleted"),
+            total_deduped_ready: m.u64_renamed("total-deduped-ready", "total-idp-dedups-ready"),
+            total_deduped_reserved: m.u64_renamed("total-deduped-reserved", "total-idp-dedups-reserved"),
+            total_deduped_delayed: m.u64_renamed("total-deduped-delayed", "total-idp-dedups-delayed"),
+            total_deduped_buried: m.u64_renamed("total-deduped-buried", "total-idp-dedups-buried"),
+            total_deduped_deleted: m.u64_renamed("total-deduped-deleted", "total-idp-dedups-deleted"),
             other: m.rest(),
         }
     }
@@ -579,8 +582,9 @@ pub struct ConStats {
     pub interval: u64,
     /// How much of the interval is left, in milliseconds.
     pub interval_left: u64,
-    /// Jobs reserved.
-    pub running: u64,
+    /// Jobs reserved. tuber 0.30.0 and others before the change call it
+    /// `running`. Either name is read.
+    pub reserved: u64,
     pub ready: u64,
 }
 
@@ -593,7 +597,7 @@ impl ConStats {
             limit_set: get_bool(&m, "limit-set"),
             interval: get_u64(&m, "interval"),
             interval_left: get_u64(&m, "interval-left"),
-            running: get_u64(&m, "running"),
+            reserved: get_u64(&m, if m.contains_key("reserved") { "reserved" } else { "running" }),
             ready: get_u64(&m, "ready"),
         }
     }
@@ -734,11 +738,24 @@ queue-time-samples: 28089
                     total-idp-dedups-reserved: 3\ntotal-idp-dedups-delayed: 2\n\
                     total-idp-dedups-buried: 70\ntotal-idp-dedups-deleted: 1\n";
         let t = TubeStats::from_yaml(yaml);
-        assert_eq!(t.total_idp_dedups_ready, 4);
-        assert_eq!(t.total_idp_dedups_reserved, 3);
-        assert_eq!(t.total_idp_dedups_delayed, 2);
-        assert_eq!(t.total_idp_dedups_buried, 70);
-        assert_eq!(t.total_idp_dedups_deleted, 1);
+        assert_eq!(t.total_deduped_ready, 4);
+        assert_eq!(t.total_deduped_reserved, 3);
+        assert_eq!(t.total_deduped_delayed, 2);
+        assert_eq!(t.total_deduped_buried, 70);
+        assert_eq!(t.total_deduped_deleted, 1);
+        assert!(t.other.is_empty(), "{:?}", t.other);
+
+        let renamed = TubeStats::from_yaml(&yaml.replace("total-idp-dedups-", "total-deduped-"));
+        assert_eq!(format!("{renamed:?}"), format!("{t:?}"));
+    }
+
+    /// `running` until tuber gave it the name the other stats have.
+    #[test]
+    fn a_con_keys_reserved_jobs_are_read_under_either_name() {
+        for name in ["reserved", "running"] {
+            let con = ConStats::from_yaml(&format!("---\nkey: \"api\"\nlimit: 4\n{name}: 3\nready: 2\n"));
+            assert_eq!((con.limit, con.reserved, con.ready), (4, 3, 2), "{name}");
+        }
     }
 
     /// tuber 0.17.0's held count: aft: jobs waiting on their group. They are

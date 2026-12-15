@@ -606,10 +606,15 @@ impl TuberClient {
     }
 
     /// Choose how this connection's reserves pick among its watched tubes.
-    /// Sends: `reserve-mode <mode>\r\n` — expects: `USING <mode>\r\n`
+    /// Sends: `reserve-mode <mode>\r\n` — expects: `RESERVE_MODE <mode>\r\n`,
+    /// or `USING <mode>\r\n` from tuber 0.30.0 and others before the change
     pub async fn reserve_mode(&mut self, mode: ReserveMode) -> Result<()> {
         self.send_line(&format!("reserve-mode {}", mode.as_str())).await?;
-        self.expect_response(&format!("USING {}", mode.as_str())).await
+        let line = self.read_line().await?;
+        match line.strip_prefix("RESERVE_MODE ").or_else(|| line.strip_prefix("USING ")) {
+            Some(set) if set == mode.as_str() => Ok(()),
+            _ => Err(self.refusal(line).await),
+        }
     }
 
     /// Remove a tube from the watch set.
@@ -729,7 +734,7 @@ impl TuberClient {
         Ok(parse_yaml_list(&body))
     }
 
-    /// A `con:` key's limit, and how many of its jobs are running and ready
+    /// A `con:` key's limit, and how many of its jobs are reserved and ready
     /// (tuber 0.22.0).
     /// Sends: `stats-con <key>\r\n` — expects: `OK <bytes>\r\n<yaml>\r\n`
     /// ([`Error::NotFound`] for a key with no settings and no jobs)
@@ -1833,7 +1838,7 @@ mod tests {
             sent,
             ["list-cons", "list-rates", "stats-con 12345", "stats-con gone", "stats-con shopify", "stats-rate shopify"]
         );
-        let cons: Vec<_> = snap.cons.iter().map(|c| (c.key.as_str(), c.limit, c.running, c.ready)).collect();
+        let cons: Vec<_> = snap.cons.iter().map(|c| (c.key.as_str(), c.limit, c.reserved, c.ready)).collect();
         assert_eq!(cons, [("12345", 0, 1, 7), ("shopify", 4, 1, 2)]);
         assert!(snap.cons[0].limit_set);
         let rates: Vec<_> =
@@ -1893,7 +1898,7 @@ mod tests {
 
         let con = c.stats_con("user-9").await.unwrap();
         assert_eq!((con.key.as_str(), con.limit, con.limit_set), ("user-9", 1, false));
-        assert_eq!((con.interval, con.interval_left, con.running, con.ready), (500, 20, 0, 1));
+        assert_eq!((con.interval, con.interval_left, con.reserved, con.ready), (500, 20, 0, 1));
         assert_eq!(c.list_cons().await.unwrap(), ["12345", "shopify"]);
         let rate = c.stats_rate("shopify").await.unwrap();
         assert_eq!((rate.key.as_str(), rate.interval, rate.interval_left, rate.ready), ("shopify", 60_000, 59_999, 2));
@@ -2045,6 +2050,21 @@ mod tests {
         c.set_timeout(Some(std::time::Duration::from_millis(200)));
         let job = c.reserve().await.unwrap().job().unwrap();
         assert_eq!((job.id, job.body.as_slice()), (9, &b"hi"[..]));
+    }
+
+    /// `RESERVE_MODE <mode>`, or an older tuber's `USING <mode>`. A reply that
+    /// names another mode isn't an answer to this.
+    #[tokio::test]
+    async fn reserve_mode_takes_either_reply() {
+        let (addr, server) =
+            converse(&[b"RESERVE_MODE weighted", b"USING weighted-fair", b"BAD_FORMAT", b"RESERVE_MODE fifo"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        c.reserve_mode(ReserveMode::Weighted).await.unwrap();
+        c.reserve_mode(ReserveMode::WeightedFair).await.unwrap();
+        assert!(matches!(c.reserve_mode(ReserveMode::Fifo).await.unwrap_err(), Error::BadFormat));
+        assert!(matches!(c.reserve_mode(ReserveMode::Weighted).await.unwrap_err(), Error::Protocol(_)));
+        drop(c);
+        server.await.unwrap();
     }
 
     /// The worker's commands: finish a job by releasing it, steer reserves by

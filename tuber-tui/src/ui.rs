@@ -1660,11 +1660,11 @@ fn tube_detail_lines(tube: &TubeStats, short: bool) -> Vec<DetailLine> {
     // time. That count is the one in red.
     let dedups = joined(
         [
-            ("ready", tube.total_idp_dedups_ready),
-            ("reserved", tube.total_idp_dedups_reserved),
-            ("delayed", tube.total_idp_dedups_delayed),
-            ("buried", tube.total_idp_dedups_buried),
-            ("deleted", tube.total_idp_dedups_deleted),
+            ("ready", tube.total_deduped_ready),
+            ("reserved", tube.total_deduped_reserved),
+            ("delayed", tube.total_deduped_delayed),
+            ("buried", tube.total_deduped_buried),
+            ("deleted", tube.total_deduped_deleted),
         ]
         .into_iter()
         .filter(|(_, n)| *n > 0)
@@ -2100,10 +2100,10 @@ fn key_spans(con: Option<&ConStats>, rate: Option<&RateStats>) -> Vec<Span<'stat
         Some(con) if con.limit == 0 => {
             let paused = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
             parts.push(vec![Span::styled("PAUSED", paused)]);
-            parts.push(count(con.running, "running"));
+            parts.push(count(con.reserved, "running"));
         }
         Some(con) => parts.push(pair(
-            format!("{}/{}", format_number(con.running), format_number(con.limit)),
+            format!("{}/{}", format_number(con.reserved), format_number(con.limit)),
             "running",
         )),
         None => {}
@@ -2976,10 +2976,10 @@ mod tests {
     }
 
     /// A `con:` key held to `limit`, and a `rate:` key, its interval in ms.
-    fn con(key: &str, limit: u64, running: u64, ready: u64) -> ConStats {
+    fn con(key: &str, limit: u64, reserved: u64, ready: u64) -> ConStats {
         ConStats::from_yaml(&format!(
             "---\nkey: \"{key}\"\nlimit: {limit}\nlimit-set: true\ninterval: 0\n\
-             interval-left: 0\nrunning: {running}\nready: {ready}\n"
+             interval-left: 0\nreserved: {reserved}\nready: {ready}\n"
         ))
     }
 
@@ -3172,7 +3172,7 @@ mod tests {
         snap.rates = vec![rate("api", 500, 0, 2)];
         snap.keys_omitted = 1;
         let mut tube = rich_tube();
-        tube.total_idp_dedups_buried = 1;
+        tube.total_deduped_buried = 1;
         tube.pause = 60;
         tube.pause_time_left = 30;
         let labels: Vec<&str> = server_detail_lines(
@@ -3356,8 +3356,8 @@ mod tests {
     #[test]
     fn the_pane_counts_idp_dedups_by_state() {
         let mut tube = rich_tube();
-        tube.total_idp_dedups_ready = 9;
-        tube.total_idp_dedups_buried = 70;
+        tube.total_deduped_ready = 9;
+        tube.total_deduped_buried = 70;
         let app = app_with_selection(vec![tube], "covers");
         let lines = draw_frame(&app, 130, 24);
         let dedups = detail_line(&lines, "dedups")

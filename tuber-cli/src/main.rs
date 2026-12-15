@@ -245,7 +245,7 @@ enum Command {
     /// List the unfinished job groups (tuber 0.23.0)
     ListGroups,
 
-    /// Show a concurrency key's limit, and its running and ready jobs (tuber 0.22.0)
+    /// Show a concurrency key's limit, and its reserved and ready jobs (tuber 0.22.0)
     StatsCon {
         /// Concurrency key
         key: String,
