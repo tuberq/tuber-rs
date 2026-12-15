@@ -1695,9 +1695,9 @@ fn tube_detail_lines(tube: &TubeStats, short: bool) -> Vec<DetailLine> {
     }
 
     // Puts an `idp:` key turned away, by the state of the job it matched. A
-    // match on a buried job queued nothing, and nothing runs until that job is
-    // kicked, so a recurring put that keeps hitting one drops its work every
-    // time. That count is the one in red.
+    // match on a buried job kicks it, so a count that keeps rising is work that
+    // fails each time it's tried. Tuber up to 0.31.0 left the job buried, and
+    // the work undone. That count is the one in red.
     let dedups = joined(
         [
             ("ready", tube.total_deduped_ready),
@@ -3403,8 +3403,9 @@ mod tests {
         assert!(detail_line(&pane(tube("")), "requeued").is_none());
     }
 
-    /// A put whose `idp:` key matches a buried job queues nothing, and nothing
-    /// runs until that job is kicked: the count to notice, so it is red.
+    /// A put whose `idp:` key matches a buried job found work that failed, and
+    /// on tuber up to 0.31.0 that stays undone: the count to notice, so it is
+    /// red.
     #[test]
     fn the_pane_counts_idp_dedups_by_state() {
         let mut tube = rich_tube();

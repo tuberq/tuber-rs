@@ -10,9 +10,11 @@ fn put(replies: &[&'static [u8]]) -> Output {
     tuber_cli(&server, &["put", "--tube", "splat.maintenance", "--idempotent", "rollup", "{}"], b"")
 }
 
-/// A dedup against a buried job queues nothing, and nothing runs until that job
-/// is kicked. Run from cron, a put like that drops its work every time; the
-/// JSON on stdout says so, but nothing is mailed unless stderr does too.
+/// A dedup that finds its job buried leaves it so on tuber up to 0.31.0, and on
+/// a newer one if its body can't be read: nothing is queued, and nothing runs
+/// until that job is kicked or deleted. Run from cron, a put like that drops
+/// its work every time; the JSON on stdout says so, but a job that sends stdout
+/// to /dev/null mails nothing unless stderr does too.
 #[test]
 fn a_dedup_against_a_buried_job_warns_on_stderr() {
     let out = put(&[b"USING splat.maintenance\r\n", b"INSERTED 47101 BURIED 1024\r\n"]);
@@ -25,6 +27,30 @@ fn a_dedup_against_a_buried_job_warns_on_stderr() {
         stderr.contains("warning") && stderr.contains("buried job 47101"),
         "no warning on stderr: {stderr:?}"
     );
+}
+
+/// Tuber after 0.31.0 kicks the buried job instead. Its work runs, but it had
+/// failed, and it runs with the body it had rather than this put's.
+#[test]
+fn a_dedup_that_kicked_a_buried_job_warns_on_stderr() {
+    // With a priority when this put was the more urgent, and without.
+    for (reply, raised_pri) in
+        [(&b"INSERTED 47101 KICKED\r\n"[..], None), (b"INSERTED 47101 KICKED 1024\r\n", Some(1024))]
+    {
+        let out = put(&[b"USING splat.maintenance\r\n", reply]);
+        assert!(out.status.success(), "status: {:?}", out.status);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["id"], 47101);
+        assert_eq!(json["duplicate"], true);
+        assert_eq!(json["state"], "KICKED");
+        assert_eq!(json["raised_pri"].as_u64(), raised_pri);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("warning") && stderr.contains("buried job 47101, and kicked it"),
+            "no warning on stderr: {stderr:?}"
+        );
+        assert!(!stderr.contains("nothing"), "it will run: {stderr:?}");
+    }
 }
 
 #[test]

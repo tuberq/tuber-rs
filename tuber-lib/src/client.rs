@@ -16,8 +16,10 @@ use tokio::net::TcpStream;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Outcome of a `put`. When `existing_state` is `Some`, an `idp:` key matched
-/// a job that was already there: nothing was enqueued, `id` is that job's id,
-/// and the state is where it currently sits (`READY`, `BURIED`, `DELETED`, …).
+/// a job that was already there: no job was added, `id` is that job's id, and
+/// the state is where it currently sits (`READY`, `BURIED`, `DELETED`, …).
+/// `KICKED` (tuber after 0.31.0) means it was buried and this put kicked it, so
+/// it runs again, with its own body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PutResult {
@@ -99,7 +101,7 @@ pub struct PutBatch {
 
 /// Parse a `put` reply. `INSERTED <id>` is a fresh insert; a trailing state
 /// (`INSERTED <id> <state> [<pri>]`) means an `idp:` key matched an existing
-/// job and nothing was enqueued. `BURIED <id>` is a fresh insert buried on
+/// job and no job was added. `BURIED <id>` is a fresh insert buried on
 /// arrival. `None` for any other reply.
 fn parse_inserted(line: &str) -> Option<PutResult> {
     let (buried, rest) = match line.split_once(' ')? {
