@@ -1259,7 +1259,9 @@ mod tests {
             let mut replies = replies.into_iter();
             loop {
                 let mut line = String::new();
-                if r.read_line(&mut line).await.unwrap() == 0 {
+                // A client that hangs up on a reply it hasn't read all of
+                // resets the connection, which is hanging up too.
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
                     break;
                 }
                 let line = line.trim_end().to_string();
