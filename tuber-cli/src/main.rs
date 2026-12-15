@@ -632,16 +632,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             };
             let res = client.put_tagged(priority, delay, ttr, &data, &tags).await?;
-            // A dedup against a buried job is still not a failure, but nothing
-            // was queued and nothing runs until that job is kicked. Run from
-            // cron, a put like that drops its work every time, and only stderr
-            // gets mailed.
-            if res.existing_state.as_deref() == Some("BURIED") {
-                eprintln!(
-                    "warning: idempotency key matched buried job {}; nothing was \
-                     queued, and nothing will run until it is kicked",
+            // A dedup against a buried job is still not a failure, but that
+            // job failed, and from a cron job that throws stdout away, this is
+            // all that says so. Tuber after 0.31.0 kicks it. An older one
+            // leaves it BURIED, as a newer one does if its body can't be read,
+            // and then the put's work is dropped.
+            match res.existing_state.as_deref() {
+                Some("KICKED") => eprintln!(
+                    "warning: idempotency key matched buried job {}, and kicked it; \
+                     it will run again, with the body it had",
                     res.id
-                );
+                ),
+                Some("BURIED") => eprintln!(
+                    "warning: idempotency key matched buried job {}; nothing was \
+                     queued, and nothing will run until it is kicked or deleted",
+                    res.id
+                ),
+                _ => {}
             }
             output(&cli.format, &put_json(&res))?;
         }

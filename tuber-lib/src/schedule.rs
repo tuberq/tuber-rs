@@ -26,8 +26,9 @@ pub struct ScheduleEntry {
     pub ttr: u32,
     /// `idp:`, `con:`, `grp:`, `aft:` as on a put, plus `catchup:<secs>`,
     /// verbatim. An `idp:` key skips a fire while the previous fire's job is
-    /// still in the tube, but if that job is buried every later fire dedups
-    /// against it and queues nothing: watch `buried-streak`.
+    /// still in the tube. If that job is buried, the fire kicks it; tuber up to
+    /// 0.31.0 left it buried, so every later fire queued nothing. Watch
+    /// `buried-streak` either way.
     pub tags: Vec<String>,
     /// The spec as tuber reads it: `5 * * * *`, `0 2 * * * Australia/Melbourne`,
     /// `@daily`, `every 10m`, `every 1h offset 5m`.
@@ -246,8 +247,10 @@ pub struct ScheduleStats {
     /// Fires the put path refused: `DRAINING`, `OUT_OF_MEMORY`,
     /// `OUT_OF_STORAGE`, `INTERNAL_ERROR`.
     pub total_rejected: u64,
-    /// Consecutive fires that deduped against a buried job. Non-zero means
-    /// the entry is queueing nothing until that job is kicked.
+    /// Consecutive fires that found their job buried. Each kicked it, so a
+    /// rising count means the job fails every time. Where `last_result` ends in
+    /// `BURIED` (tuber up to 0.31.0, or a body tuber can't read), the entry is
+    /// queueing nothing until that job is kicked or deleted.
     pub buried_streak: u64,
 }
 

@@ -144,9 +144,14 @@ read `idp:series:123` as key `series` with a 123-second TTL: give a TTL with
 `--idempotent-ttl`, and a concurrency limit as `--concurrency key:N`.
 
 A put whose `--idempotent` key matches a buried job still exits 0 (the key did
-its job), but warns on stderr: nothing was queued, and nothing runs until that
-job is kicked, so a put from cron that keeps hitting it would otherwise drop
-its work without a word.
+its job), but warns on stderr, since that job failed:
+
+- **`"state": "KICKED"`** (tuber after 0.31.0): the put kicked it, so it runs
+  again, with its own body and not the one just put.
+- **`"state": "BURIED"`**: nothing was queued, and nothing runs until that job is
+  kicked or deleted, so a put from cron that keeps hitting it drops its work
+  every time. Tuber up to 0.31.0 leaves any buried job so; a newer one, only a
+  job whose body it can't read.
 
 `put-batch` sends stdin's lines (empty ones skipped) or its arguments with
 tuber's `put-batch`, in batches cut to the limits the server's `stats`
