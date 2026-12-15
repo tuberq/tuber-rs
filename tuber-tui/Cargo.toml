@@ -9,7 +9,7 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-tuber-lib = { workspace = true }
+tuber-lib = { workspace = true, features = ["tls"] }
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
 tokio = { workspace = true }

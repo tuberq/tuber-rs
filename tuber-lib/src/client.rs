@@ -1,4 +1,6 @@
+use crate::addr::{Addr, HttpAddr};
 use crate::error::{Error, Result};
+use crate::http;
 use crate::model::{ConStats, GroupStats, IdpStats, JobStats, RateStats, ServerStats, Snapshot, TubeStats};
 use crate::name::{check_name, check_tag};
 use crate::parse::parse_yaml_list;
@@ -6,7 +8,7 @@ use crate::schedule::{self, ScheduleEntry, ScheduleStats, ScheduleSyncError, Syn
 use std::future::Future;
 use std::io;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 /// How long [`TuberClient::connect`] waits to connect, and then for each reply.
@@ -192,13 +194,28 @@ const SNAPSHOT_KEYS: usize = 100;
 /// The largest weight [`TuberClient::watch_weighted`] takes.
 pub const MAX_WATCH_WEIGHT: u32 = 9999;
 
+/// How long closing a connection may take. Over TLS it says goodbye first,
+/// which a stuck connection never takes.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What a connection runs over: TCP, a Unix socket, or TLS.
+trait Stream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> Stream for S {}
+
+/// Boxed, so that a [`TuberClient`] is one type whatever it runs over.
+type Connection = BufReader<Box<dyn Stream>>;
+
+fn connection(stream: impl Stream + 'static) -> Connection {
+    BufReader::new(Box::new(stream))
+}
+
 /// One connection to tuber.
 ///
 /// Errors are [`Error`]s: tuber's refusals leave the connection usable, and
 /// an I/O, timeout or framing error closes it (see [`Error::is_fatal`]).
 pub struct TuberClient {
-    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
-    writer: tokio::net::tcp::OwnedWriteHalf,
+    stream: Connection,
+    addr: Addr,
     /// Set by a fatal error. The socket has been shut, and every call fails
     /// with [`Error::Closed`] without sending anything.
     closed: bool,
@@ -212,25 +229,34 @@ pub struct TuberClient {
 }
 
 impl TuberClient {
-    /// Connect, waiting at most [`DEFAULT_TIMEOUT`] to connect and then for
-    /// each reply.
+    /// Connect to `addr`, waiting at most [`DEFAULT_TIMEOUT`] to connect and
+    /// then for each reply.
+    ///
+    /// `addr` is one of:
+    ///
+    /// - `host:port`: the queue's port
+    /// - `unix:<path>`: a Unix socket
+    /// - `http://host[:port][/path]`: tuber's `--http-port`, or a proxy in
+    ///   front of it. The port is 80 unless given, and the path `/tuber`
+    /// - `https://host[:port][/path]`: a proxy that adds TLS, port 443 unless
+    ///   given. It needs this crate's `tls` feature. `SSL_CERT_FILE` names the
+    ///   authorities to trust instead of the public ones
+    ///
+    /// [`Error::will_persist`] says whether trying again could help.
     pub async fn connect(addr: &str) -> Result<Self> {
         Self::connect_with_timeout(addr, Some(DEFAULT_TIMEOUT)).await
     }
 
-    /// Connect, waiting at most `timeout` to connect and then for each reply;
-    /// `None` waits as long as it takes.
+    /// [`connect`](Self::connect), waiting at most `timeout` to connect and
+    /// then for each reply; `None` waits as long as it takes.
     pub async fn connect_with_timeout(addr: &str, timeout: Option<Duration>) -> Result<Self> {
         let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
-        let stream = match within(deadline, TcpStream::connect(addr)).await {
-            Some(stream) => stream.map_err(Error::Io)?,
-            None => return Err(Error::Timeout),
-        };
-        stream.set_nodelay(true).map_err(Error::Io)?;
-        let (reader, writer) = stream.into_split();
+        let addr = Addr::parse(addr)?;
+        // The deadline covers TLS and the upgrade too.
+        let stream = within(deadline, dial(&addr)).await.unwrap_or(Err(Error::Timeout))?;
         Ok(Self {
-            reader: BufReader::new(reader),
-            writer,
+            stream,
+            addr,
             closed: false,
             timeout,
             deadline: None,
@@ -1055,7 +1081,7 @@ impl TuberClient {
         let mut body = Vec::with_capacity(bytes.min(64 * 1024) + 2);
         let deadline = self.deadline;
         let read = {
-            let mut rest = (&mut self.reader).take(bytes as u64 + 2);
+            let mut rest = (&mut self.stream).take(bytes as u64 + 2);
             within(deadline, rest.read_to_end(&mut body)).await
         };
         if self.io(read).await? != bytes + 2 {
@@ -1094,6 +1120,10 @@ impl TuberClient {
             // EXPECTED_CRLF: tuber has closed its end.
             Some(e) if e.is_fatal() => self.close(e).await,
             Some(e) => e,
+            None if line.starts_with("HTTP/") => {
+                let msg = format!("{} answered {line:?}: that's an HTTP port, so give it as http://{0}", self.addr);
+                self.close(Error::WrongPort(msg)).await
+            }
             None => self.protocol(format!("unexpected reply {line:?}")).await,
         }
     }
@@ -1106,7 +1136,10 @@ impl TuberClient {
     /// any job it held, and refuse every later call.
     async fn close(&mut self, err: Error) -> Error {
         self.closed = true;
-        let _ = self.writer.shutdown().await;
+        if tokio::time::timeout(CLOSE_TIMEOUT, self.stream.shutdown()).await.is_err() {
+            // Drops the socket, which closes it whatever is stuck.
+            self.stream = connection(tokio::io::empty());
+        }
         err
     }
 
@@ -1117,8 +1150,8 @@ impl TuberClient {
         }
         self.deadline = self.timeout.map(|t| tokio::time::Instant::now() + t);
         let sent = async {
-            self.writer.write_all(frame).await?;
-            self.writer.flush().await
+            self.stream.write_all(frame).await?;
+            self.stream.flush().await
         };
         let sent = within(self.deadline, sent).await;
         self.io(sent).await
@@ -1153,7 +1186,7 @@ impl TuberClient {
     /// Read one reply line, without its line ending.
     async fn read_line(&mut self) -> Result<String> {
         let mut line = Vec::new();
-        let read = within(self.deadline, self.reader.read_until(b'\n', &mut line)).await;
+        let read = within(self.deadline, self.stream.read_until(b'\n', &mut line)).await;
         self.io(read).await?;
         if !line.ends_with(b"\n") {
             return Err(self.eof("connection closed").await);
@@ -1167,6 +1200,45 @@ impl TuberClient {
             Err(_) => Err(self.protocol("a reply line that isn't UTF-8".to_string()).await),
         }
     }
+}
+
+/// Connect to `addr`, up to where the protocol starts.
+async fn dial(addr: &Addr) -> Result<Connection> {
+    // "Connection refused" alone doesn't say by what.
+    let named = |e: io::Error| Error::Io(io::Error::new(e.kind(), format!("{addr}: {e}")));
+    match addr {
+        Addr::Tcp(host_port) => Ok(connection(dial_tcp(host_port).await.map_err(named)?)),
+        #[cfg(unix)]
+        Addr::Unix(path) => Ok(connection(tokio::net::UnixStream::connect(path).await.map_err(named)?)),
+        #[cfg(not(unix))]
+        Addr::Unix(_) => Err(Error::InvalidInput(format!("{addr}: no Unix sockets on this system"))),
+        Addr::Http(http) => {
+            #[cfg(not(feature = "tls"))]
+            if http.tls {
+                return Err(Error::InvalidInput(format!("{addr}: built without TLS (tuber-lib's `tls` feature)")));
+            }
+            let tcp = dial_tcp(&http.host_port()).await.map_err(named)?;
+            let mut stream = secure(tcp, http).await.map_err(named)?;
+            http::upgrade(&mut stream, http).await?;
+            Ok(stream)
+        }
+    }
+}
+
+async fn dial_tcp(host_port: &str) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect(host_port).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// `tcp`, in TLS if the address asks for it.
+async fn secure(tcp: TcpStream, addr: &HttpAddr) -> io::Result<Connection> {
+    #[cfg(feature = "tls")]
+    if addr.tls {
+        return Ok(connection(crate::tls::connect(tcp, &addr.host).await?));
+    }
+    debug_assert!(!addr.tls, "refused by `dial`");
+    Ok(connection(tcp))
 }
 
 /// Run `f` to completion, or until `deadline`: `None` when it missed it.
@@ -1259,7 +1331,9 @@ mod tests {
             let mut replies = replies.into_iter();
             loop {
                 let mut line = String::new();
-                if r.read_line(&mut line).await.unwrap() == 0 {
+                // A client that hangs up on a reply it hasn't read all of
+                // resets the connection, which is hanging up too.
+                if r.read_line(&mut line).await.unwrap_or(0) == 0 {
                     break;
                 }
                 let line = line.trim_end().to_string();
@@ -1294,6 +1368,79 @@ mod tests {
             sent
         });
         (addr, server)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_unix_socket_carries_the_protocol() {
+        let path = std::env::temp_dir().join(format!("tuber-rs-{}.sock", std::process::id()));
+        let addr = format!("unix:{}", path.display());
+        let Err(missing) = TuberClient::connect(&addr).await else { panic!("nothing listens yet") };
+        assert!(missing.to_string().starts_with(&addr), "{missing}");
+
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            stream.write_all(b"USING emails\r\n").await.unwrap();
+            line
+        });
+        let mut client = TuberClient::connect(&addr).await.unwrap();
+        client.use_tube("emails").await.unwrap();
+        assert_eq!(server.await.unwrap(), "use emails\r\n");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Takes writes, never answers, and never finishes closing: TLS to a peer
+    /// that has stopped reading.
+    struct Stuck {
+        /// Held while the socket would be open.
+        _open: std::sync::Arc<()>,
+    }
+
+    impl AsyncRead for Stuck {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for Stuck {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_will_not_close_is_dropped() {
+        let open = std::sync::Arc::new(());
+        let mut client = TuberClient {
+            stream: connection(Stuck { _open: open.clone() }),
+            addr: Addr::Tcp("q:1".into()),
+            closed: false,
+            timeout: Some(Duration::from_secs(5)),
+            deadline: None,
+            batch_limits: None,
+        };
+        let began = tokio::time::Instant::now();
+        assert!(matches!(client.stats().await, Err(Error::Timeout)));
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(std::sync::Arc::strong_count(&open), 1, "the socket is still open");
     }
 
     fn entry(name: &str, spec: &str) -> ScheduleEntry {

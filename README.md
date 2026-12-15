@@ -167,6 +167,8 @@ code says which kind of failure it was:
 | 4 | `TIMED_OUT`, `DEADLINE_SOON` | A reserve that got no job |
 | 5 | `DRAINING`, `OUT_OF_MEMORY`, `BAD_SCHEDULE`, … | Tuber refused the command; also `put-batch` when a job was refused (its output says which) |
 | 6 | `UNREACHABLE`, `NO_REPLY`, `PROTOCOL_ERROR` | No server, or it stopped answering (30s) or made no sense |
+| 6 | `NOT_UPGRADED` | A [URL](#over-http) answered with an HTTP error, which `message` gives: worth retrying on a 503, not on a 401 or 403 |
+| 6 | `WRONG_PORT` | Tuber's queue port given as `http://`, or its HTTP port given without; `message` says how to give it |
 
 ### Recurring schedules
 
@@ -213,12 +215,40 @@ next boot will undo it.
 
 | Option | Default | Description |
 |---|---|---|
-| `-a, --addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, or `:port` |
+| `-a, --addr` | `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server address: `host:port`, `host`, `:port`, `unix:<path>`, or a [URL](#over-http) |
 | `-f, --format` | `json` | Output format: `json` or `text` |
 
 `TUBER_URL` is the same variable the Ruby gem reads, so one setting points every
-client at the same server. Despite the name it takes a bare address, not a URL.
-`TUBER_ADDR`, the name tuber-cli and tuber-tui used before, still works.
+client at the same server. Despite the name it takes a bare address too, as `-a`
+does; the Ruby gem doesn't take a URL yet. `TUBER_ADDR`, the name tuber-cli and
+tuber-tui used before, still works.
+
+### Over HTTP
+
+A tuber started with `--http-port` (after 0.29.0) can be reached through a web
+proxy such as Caddy, which can add TLS. tuber-cli and tuber-tui both take:
+
+| Address | Connects to |
+|---|---|
+| `http://host[:port][/path]` | port 80 unless given |
+| `https://host[:port][/path]` | port 443 unless given |
+
+```bash
+tuber-cli -a http://localhost:8080 stats
+tuber-cli -a https://queue.example.com stats
+tuber-cli -a https://example.com/client1/tuber stats   # behind a prefix
+```
+
+- **The path** is the whole path to ask on, `/tuber` unless given. Where a proxy
+  puts tuber under a prefix, include both: `/client1/tuber`. The proxy has to
+  take the prefix off again, as Caddy's `handle_path /client1/*` does.
+- **The proxy** has to pass the upgrade on. Caddy's `reverse_proxy` does as it
+  is.
+- **Certificates** are checked against the public authorities. For a private
+  one, such as Caddy's `tls internal`, name its root certificate in
+  `SSL_CERT_FILE`, which is then trusted instead of them.
+- **Logging in** isn't supported yet, so a proxy that wants a credential answers
+  `401`. tuber-tui stops polling a server that answers `401` or `403`.
 
 ## tuber-tui
 
@@ -287,6 +317,7 @@ tuber-tui                        # connects to $TUBER_URL or localhost:11300
 tuber-tui staging.example.com    # custom host
 tuber-tui :11301                 # custom port
 tuber-tui -a :11301              # or -a/--addr, as tuber-cli takes it
+tuber-tui https://q.example.com  # through a proxy, or unix:/run/tuber.sock
 tuber-tui -i 0.5                 # faster polling (0.5s)
 tuber-tui hetz01 hetz02 staging  # several servers: 1, 2 and 3
 TUBER_URLS=misc01,hetz01 tuber-tui  # or list them in the environment
@@ -294,7 +325,7 @@ TUBER_URLS=misc01,hetz01 tuber-tui  # or list them in the environment
 
 | Option | Default | Description |
 |---|---|---|
-| `[HOST]...` positional | `$TUBER_URLS`; else `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server addresses, one per server to watch (same lookup as tuber-cli). `-a/--addr` may be repeated instead |
+| `[HOST]...` positional | `$TUBER_URLS`; else `$TUBER_URL`, `$TUBER_ADDR`, `$BEANSTALKD_URL`, or `localhost:11300` | Server addresses, one per server to watch, each as tuber-cli takes it (same lookup too). `-a/--addr` may be repeated instead |
 | `-i, --interval` | `1.5` | Poll interval in seconds, more than 0 and at most 86400 |
 
 ### Keys
@@ -505,6 +536,10 @@ loop {
 }
 ```
 
+`connect` also takes `unix:<path>`, and `http://` and `https://` URLs as
+[above](#over-http). `https://` needs the crate's `tls` feature, which is off by
+default.
+
 `put_batch` puts up to 1000 jobs with one command, each a `BatchJob` with its
 own fields and tags, and returns the results of those put and, if one was
 refused, why: the server stops there. `put_batch_limits` gives the server's
@@ -515,7 +550,9 @@ Errors are `tuber_lib::Error`. Tuber's refusals (`NotFound`, `Draining`,
 `InternalError`, …) leave the connection usable. An I/O error, a timeout (30
 seconds per reply by default; see `set_timeout`) or a reply the client can't
 read closes it, handing back any job it held; `is_fatal()` says which, and
-every later call fails with `Closed` until you connect again. A put answered
+every later call fails with `Closed` until you connect again. `will_persist()`
+says when connecting again won't help either: a proxy answered `401` or `403`,
+or the address is wrong. A put answered
 `InternalError` wasn't queued but may come back after a tuber restart, so retry
 it with an `idp:` key.
 

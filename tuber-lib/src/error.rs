@@ -27,6 +27,19 @@ pub enum Error {
     /// A reply this client can't read: tuber and the client disagree about
     /// the protocol, or about where they are in it.
     Protocol(String),
+    /// An `http://` or `https://` address that answered, but not by switching
+    /// to tuber's protocol: a proxy that wants a credential, say, or tuber
+    /// while it starts. See [`will_persist`](Self::will_persist).
+    NotUpgraded {
+        /// Its HTTP status, such as 401; 101 if it switched to something else.
+        status: u16,
+        /// Which address, what it answered, and what that likely means.
+        message: String,
+    },
+    /// An address that names one of tuber's two kinds of port as the other:
+    /// `http://` for the queue's port, or a plain address for an HTTP one. The
+    /// message says how to give it instead.
+    WrongPort(String),
     /// An earlier `Io`, `Timeout` or `Protocol` error closed this connection.
     Closed,
     /// Refused before anything was sent: a name, tag or argument tuber would
@@ -121,12 +134,27 @@ impl Error {
     /// True when this error closed the connection: reconnect to go on.
     pub fn is_fatal(&self) -> bool {
         match self {
-            Self::Io(_) | Self::Timeout | Self::Protocol(_) | Self::Closed | Self::ExpectedCrlf => {
-                true
-            }
+            Self::Io(_)
+            | Self::Timeout
+            | Self::Protocol(_)
+            | Self::NotUpgraded { .. }
+            | Self::WrongPort(_)
+            | Self::Closed
+            | Self::ExpectedCrlf => true,
             Self::ScheduleSync(e) => e.closed,
             _ => false,
         }
+    }
+
+    /// True when connecting again will only fail the same way, until someone
+    /// changes the address or what it answers: a proxy refused the client
+    /// (`401`, `403`), it's tuber's other port, or the address can't be used
+    /// at all. Don't retry one.
+    pub fn will_persist(&self) -> bool {
+        matches!(
+            self,
+            Self::InvalidInput(_) | Self::WrongPort(_) | Self::NotUpgraded { status: 401 | 403, .. }
+        )
     }
 }
 
@@ -137,7 +165,9 @@ impl fmt::Display for Error {
             Self::Timeout => f.write_str("timed out waiting for the server"),
             Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Self::Closed => f.write_str("connection closed after an earlier error"),
-            Self::InvalidInput(msg) => f.write_str(msg),
+            Self::InvalidInput(msg) | Self::WrongPort(msg) | Self::NotUpgraded { message: msg, .. } => {
+                f.write_str(msg)
+            }
             Self::ScheduleSync(e) => write!(f, "{e}"),
             other => f.write_str(other.reply().unwrap_or("unknown error")),
         }
@@ -163,8 +193,10 @@ impl From<Error> for io::Error {
         let kind = match e {
             Error::Io(e) => return e,
             Error::Timeout => io::ErrorKind::TimedOut,
-            Error::InvalidInput(_) => io::ErrorKind::InvalidInput,
+            Error::InvalidInput(_) | Error::WrongPort(_) => io::ErrorKind::InvalidInput,
             Error::Protocol(_) => io::ErrorKind::InvalidData,
+            Error::NotUpgraded { status: 401 | 403, .. } => io::ErrorKind::PermissionDenied,
+            Error::NotUpgraded { .. } => io::ErrorKind::ConnectionRefused,
             Error::Closed => io::ErrorKind::NotConnected,
             _ => io::ErrorKind::Other,
         };

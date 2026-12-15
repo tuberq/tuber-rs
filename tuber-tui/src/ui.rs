@@ -4,6 +4,7 @@ use crate::app::{
 };
 use crate::theme::Background;
 use std::collections::BTreeMap;
+use tuber_lib::Addr;
 use tuber_lib::model::{ConStats, RateStats, ServerStats, Snapshot, TubeStats};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -562,7 +563,7 @@ fn top_bar_title(app: &App, width: u16) -> Line<'static> {
             let label = match &names[i] {
                 Some(name) => name.clone(),
                 None if with_port => server.addr.clone(),
-                None => host(&server.addr).to_string(),
+                None => without_port(&server.addr),
             };
             // Bold says which is on screen; colour says which needs looking
             // at, wherever it is. A healthy server off screen recedes.
@@ -590,14 +591,22 @@ fn top_bar_title(app: &App, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// An address's host, without its port.
-fn host(addr: &str) -> &str {
-    addr.rsplit_once(':').map_or(addr, |(host, _)| host)
+/// An address without its port: `hetz01`, or `https://q.example.com`.
+fn without_port(addr: &str) -> String {
+    match (Addr::parse(addr), port(addr)) {
+        (Ok(Addr::Http(http)), Some(port)) => addr.replacen(&format!("{}:{port}", http.host), &http.host, 1),
+        (_, Some(port)) => addr.strip_suffix(&format!(":{port}")).unwrap_or(addr).to_string(),
+        (_, None) => addr.to_string(),
+    }
 }
 
-/// An address's port, if it names one.
-fn port(addr: &str) -> Option<&str> {
-    addr.rsplit_once(':').map(|(_, port)| port)
+/// An address's port, if it has one: a Unix socket doesn't.
+fn port(addr: &str) -> Option<String> {
+    match Addr::parse(addr).ok()? {
+        Addr::Tcp(addr) => addr.rsplit_once(':').map(|(_, port)| port.to_string()),
+        Addr::Http(http) => Some(http.port.to_string()),
+        _ => None,
+    }
 }
 
 /// The longest server name the server list shows whole; a longer one is cut
@@ -693,7 +702,10 @@ fn top_bar_lines(app: &App) -> Vec<Line<'static>> {
                 format!(" Error: {err}"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )),
-            Line::from(" Reconnecting..."),
+            Line::from(match app.server().gave_up {
+                true => " Not trying again: fix that, then restart tuber-tui",
+                false => " Reconnecting...",
+            }),
         ];
     }
 
@@ -3482,6 +3494,20 @@ mod tests {
         assert!(title.starts_with(" tuber-tui v"), "{title:?}");
     }
 
+    /// The second line says whether an error is being retried. A command's
+    /// snapshot doesn't clear one that isn't: no poll will follow it.
+    #[test]
+    fn the_bar_says_whether_it_is_trying_again() {
+        let mut app = servers_app(&["a:1"]);
+        let second = |app: &App| line_text(&top_bar_lines(app)[1]);
+        app.set_error(0, "Connect failed".to_string());
+        assert_eq!(second(&app), " Reconnecting...");
+        app.give_up(0, "401".to_string());
+        assert!(second(&app).contains("Not trying again"), "{:?}", second(&app));
+        app.update(0, Snapshot::new(ServerStats::from_yaml("version: tuber 0.18.0\n"), sample_tubes()));
+        assert_eq!(app.server().error.as_deref(), Some("401"));
+    }
+
     /// Bold is the one on screen; a healthy server off screen is dimmed, and
     /// one in trouble takes the colour the trouble has in its own top bar.
     #[test]
@@ -3594,6 +3620,16 @@ mod tests {
         for width in [120u16, 55, 35] {
             assert!(line_text(&top_bar_title(&app, width)).chars().count() <= width as usize);
         }
+
+        let urls = servers_app(&["https://a.example.com:443", "https://b.example.com:443/client1/tuber"]);
+        let mid = line_text(&top_bar_title(&urls, 90));
+        assert!(
+            mid.contains("1 https://a.example.com \u{2502} 2 https://b.example.com/client1/tuber"),
+            "{mid:?}"
+        );
+        let sockets = servers_app(&["unix:/run/a.sock", "unix:/run/b.sock"]);
+        let narrow = line_text(&top_bar_title(&sockets, 42));
+        assert!(narrow.contains("1 unix:/run/a.sock \u{2502} 2 unix:/run/b.sock"), "{narrow:?}");
 
         let mixed = servers_app(&["hetz01:11300", "hetz01:11301"]);
         let narrow = line_text(&top_bar_title(&mixed, 40));

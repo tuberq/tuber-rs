@@ -12,8 +12,10 @@ mod schedule_file;
 #[derive(Parser)]
 #[command(name = "tuber-cli", version, about = "CLI for tuber/beanstalkd job queue")]
 struct Cli {
-    /// Server address [host][:port] [default: $TUBER_URL, $TUBER_ADDR,
-    /// $BEANSTALKD_URL, then localhost:11300]
+    /// Server address: [host][:port], unix:<path>, or
+    /// http[s]://host[:port][/path] for tuber's --http-port or a proxy in
+    /// front of it [default: $TUBER_URL, $TUBER_ADDR, $BEANSTALKD_URL, then
+    /// localhost:11300]
     #[arg(short, long, global = true, value_name = "ADDR")]
     addr: Option<String>,
 
@@ -426,6 +428,8 @@ fn classify(err: &anyhow::Error) -> (&str, u8) {
         E::InvalidInput(_) => ("INVALID_INPUT", exit::USAGE),
         E::Io(_) => ("UNREACHABLE", exit::UNREACHABLE),
         E::Timeout => ("NO_REPLY", exit::UNREACHABLE),
+        E::NotUpgraded { .. } => ("NOT_UPGRADED", exit::UNREACHABLE),
+        E::WrongPort(_) => ("WRONG_PORT", exit::UNREACHABLE),
         E::Protocol(_) | E::Closed => ("PROTOCOL_ERROR", exit::UNREACHABLE),
         E::ScheduleSync(e) => (&e.status, exit::REFUSED),
         _ => ("ERROR", exit::OTHER),

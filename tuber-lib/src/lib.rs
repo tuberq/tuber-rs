@@ -30,17 +30,26 @@
 //! # }
 //! ```
 //!
+//! [`TuberClient::connect`] takes `host:port`, `unix:<path>`, or an `http://`
+//! or `https://` URL: tuber's `--http-port`, or a proxy in front of it.
+//! `https://` needs this crate's `tls` feature.
+//!
 //! Errors are [`Error`]s. Tuber's refusals leave the connection usable; an
 //! I/O error, a timeout or a reply the client can't read closes it (see
 //! [`Error::is_fatal`]).
 
+mod addr;
 pub mod client;
 mod error;
+mod http;
 pub mod model;
 mod name;
 pub mod parse;
 pub mod schedule;
+#[cfg(feature = "tls")]
+mod tls;
 
+pub use addr::{Addr, HttpAddr};
 pub use client::{BatchJob, Job, PutBatch, PutBatchLimits, PutResult, ReserveMode, Reserved, TuberClient};
 pub use name::{check_name, tag};
 pub use error::{Error, Result};
@@ -48,12 +57,17 @@ pub use error::{Error, Result};
 const DEFAULT_HOST: &str = "localhost";
 const DEFAULT_PORT: &str = "11300";
 
-/// Normalize a host:port input string.
+/// Complete an address as a person gives it.
 ///
 /// - `None` or empty -> `"localhost:11300"`
 /// - `":1234"` -> `"localhost:1234"`
 /// - `"myhost"` -> `"myhost:11300"`
 /// - `"myhost:1234"` -> `"myhost:1234"`
+/// - `"http://myhost"` -> `"http://myhost:80"`
+/// - `"https://myhost"` -> `"https://myhost:443"`
+/// - `"unix:/run/tuber.sock"` as it is
+///
+/// One that can't be used is left for [`TuberClient::connect`] to refuse.
 pub fn resolve_addr(input: Option<&str>) -> String {
     let input = input.unwrap_or("").trim();
     if input.is_empty() {
@@ -63,7 +77,7 @@ pub fn resolve_addr(input: Option<&str>) -> String {
         return format!("{DEFAULT_HOST}{input}");
     }
     if input.contains(':') {
-        return input.to_string();
+        return Addr::parse(input).map_or_else(|_| input.to_string(), |addr| addr.to_string());
     }
     format!("{input}:{DEFAULT_PORT}")
 }
@@ -71,8 +85,8 @@ pub fn resolve_addr(input: Option<&str>) -> String {
 /// Env vars that name the server, most preferred first. `TUBER_URL` is what
 /// the Ruby gem reads, `TUBER_ADDR` what tuber-cli/tuber-tui read before they
 /// adopted `TUBER_URL`, and `BEANSTALKD_URL` the beanstalkd convention.
-/// Despite the names, each holds a bare `[host][:port]`, not a URL with a
-/// scheme.
+/// Despite the names, each holds a bare `[host][:port]` or `unix:<path>`, or
+/// else an `http://` or `https://` URL.
 pub const ADDR_ENV_VARS: [&str; 3] = ["TUBER_URL", "TUBER_ADDR", "BEANSTALKD_URL"];
 
 /// The server to dial: `flag` if given, else the first non-empty var in
@@ -90,7 +104,7 @@ fn server_addr_with(flag: Option<&str>, env: impl Fn(&str) -> Option<String>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::server_addr_with;
+    use super::{resolve_addr, server_addr_with};
 
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |k| {
@@ -123,5 +137,19 @@ mod tests {
         assert_eq!(server_addr_with(None, &blank_url), "localhost:1234");
         let host_only = env(&[("TUBER_URL", "q.internal")]);
         assert_eq!(server_addr_with(None, &host_only), "q.internal:11300");
+    }
+
+    #[test]
+    fn resolve_addr_gives_a_url_its_port_and_leaves_a_socket_alone() {
+        for (given, completed) in [
+            ("http://q.internal", "http://q.internal:80"),
+            (" https://q.internal/ ", "https://q.internal:443"),
+            ("http://q:8080/client1/tuber", "http://q:8080/client1/tuber"),
+            ("unix:tmp/tuber.sock", "unix:tmp/tuber.sock"),
+            // Refused by `connect`, which says why.
+            ("beanstalk://q:11300", "beanstalk://q:11300"),
+        ] {
+            assert_eq!(resolve_addr(Some(given)), completed);
+        }
     }
 }
