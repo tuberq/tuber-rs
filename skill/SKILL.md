@@ -97,6 +97,19 @@ tuber-cli stats-job 42
 
 # Group statistics (debug why aft: jobs aren't running)
 tuber-cli stats-group batch-1
+
+# Which groups are unfinished (tuber 0.23.0)
+tuber-cli list-groups
+
+# The job an idp: key names, without putting one (tuber 0.23.0). state "deleted"
+# = in cooldown, for cooldown_left seconds; exit 3, NOT_FOUND = not queued
+tuber-cli stats-idp emails welcome-user-42
+
+# con: and rate: keys: what each is set to, and its ready jobs
+tuber-cli list-cons               # those with settings (tuber 0.22.0)
+tuber-cli stats-con shopify       # limit, limit_set, interval, interval_left, reserved, ready
+tuber-cli list-rates              # those with an interval (tuber 0.24.0)
+tuber-cli stats-rate shopify      # interval, interval_left, ready
 ```
 
 To see what a worker would get next, use `peek-ready`, not `reserve` — a
@@ -161,14 +174,15 @@ server.
 
 ### Tuber extensions
 
-Tuber adds four optional tags to `put`:
+Tuber adds five optional tags to `put`, at most one of each:
 
 | Tag | `tuber-cli put` | `tuber put` | Effect |
 | --- | --- | --- | --- |
 | `idp:<key>[:<ttl>]` | `--idempotent <key>` `[--idempotent-ttl <n>]` | `-i <key>[:<ttl>]` | Drop the put if a job with this key is already in the tube |
 | `grp:<name>` | `--group <name>` | `-g <name>` | Add the job to a group (fan-out) |
 | `aft:<name>` | `--after <name>` | `--aft <name>` | Hold the job until every job in the group is deleted (fan-in); checked once, see below |
-| `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, see below |
+| `con:<key>[:<n>]` | `--concurrency <key>[:<n>]` | `-c <key>[:<n>]` | At most `n` (default 1) jobs with this key reserved at once; mixed limits take the smallest, and a limit set on the key (`con-set`) overrides them all, see below |
+| `rate:<key>` | (none yet) | `--rate <key>` | Start this key's jobs at least its `rate-set` interval apart, see below |
 
 ```bash
 # Idempotent put -- drops the put if a job with this key exists in the tube
@@ -194,6 +208,21 @@ reservation ends (delete, release, bury, TTR timeout, or disconnect). When jobs
 sharing a key declare different limits, the key's limit is the smallest among
 its ready and reserved jobs; a delayed or buried job doesn't tighten it until
 it can run.
+
+**A key can also have settings in the server** (tuber 0.22.0), set with
+`con-set` over [raw protocol](#concurrency-key-settings), since tuber-cli can
+show them but not set them: a `limit` that overrides every job's `:n`, up or
+down (`limit=0` pauses the key). Jobs then name only the key (`con:shopify`).
+With `-b` it's kept over a restart (tuber 0.24.0). It takes an `interval` too,
+but that's deprecated: use `rate:`.
+
+**`con:` is how many run at once, `rate:` how often they start** (tuber 0.24.0;
+an older one answers the put `BAD_FORMAT`). `rate-set`, over
+[raw protocol](#rate-key-settings), gives a `rate:` key an interval in ms, the
+least time between starts of its jobs across every tube and worker, so
+`interval=500` is 2 a second. Until it has one, the key holds nothing back. A
+job can have both: `con:order-9 rate:shopify`. With `-b` the interval is kept
+over a restart.
 
 **An `aft:` job checks its group once**, when it is put (or when its delay is
 up). If the group has no pending jobs then, the job is released, and it stays
@@ -232,10 +261,9 @@ buried job so, and a newer one only a job whose body it can't read (delete it).
 only for `BURIED`), still exiting 0. `stats-tube` counts both as
 `total_deduped_buried`; if it keeps rising, the work fails each time it's tried.
 
-A duplicate with a more urgent (lower)
-priority ratchets the existing job's priority down — never up; `stats-job`
-shows the result, and `tuber-cli put` reports the new priority as
-`"raised_pri"`.
+A duplicate with a more urgent (lower) priority ratchets the existing job's
+priority down — never up; `stats-job` shows the result, and `tuber-cli put`
+reports the new priority as `"raised_pri"`.
 
 > **Colons in keys are a trap.** Keys and group names allow letters, digits
 > and `- + / ; . $ _ ( )` — no colon. In `idp:` and `con:` the **last** colon
@@ -262,7 +290,8 @@ tuber-cli kick 10 --tube emails
 tuber-cli kick-job 42
 
 # Kick only buried jobs, never delayed ones, oldest first (tuber 0.31.0; count
-# defaults to 1). With --reason, only those buried for exactly that.
+# defaults to 1). With --reason, only those buried for exactly that. Never put
+# reason= on a raw `kick`: beanstalkd ignores it and kicks any jobs.
 tuber-cli kick-buried emails 1000 --reason Net::ReadTimeout
 
 # Reserve -- see the trap below: these hand the job straight back on exit
@@ -399,7 +428,7 @@ Specs: 5-field cron (`5 * * * *`, names like `MON-FRI`), optionally followed
 by an IANA zone (`0 2 * * * Australia/Melbourne`; default UTC) or prefixed
 `CRON_TZ=<zone>`; `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`; or
 `every 30s|10m|1h|1d [offset 5m]`, aligned to the epoch (`every 10m` fires at
-:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`), plus
+:00, :10, :20). Tags are `put`'s (`idp:`, `con:`, `grp:`, `aft:`, `rate:`), plus
 `catchup:<secs>`: after downtime, missed ticks fire **once** by default;
 `catchup:300` fires that one only if it's under 5 minutes stale, `catchup:0`
 never. Give recurring entries an `idp:` key so a fire is skipped while the last
@@ -453,10 +482,11 @@ trap below doesn't apply to it.
 **A job reservation belongs to the connection that made it, and each
 `tuber-cli` invocation is a new connection that closes on exit.** So nothing
 can follow `tuber-cli reserve` to finish the job: the reservation dies with the
-process, and the job goes **straight back to ready** the moment `tuber-cli`
-exits (its `reserves` count still went up). The same
-holds for an `nc` session — when `nc` exits, everything it reserved is
-released. Commands that only make sense inside one live session:
+process, and the job goes **straight back to the queue** the moment `tuber-cli`
+exits (its `reserves` count still went up). Do that to one job five times in a
+row and it's buried: see **TTR matters** below. To look at a job, `peek`. The
+same holds for an `nc` session — when `nc` exits, everything it reserved goes
+back too. Commands that only make sense inside one live session:
 
 | Command | Why it can't be a one-shot |
 | --- | --- |
@@ -464,7 +494,8 @@ released. Commands that only make sense inside one live session:
 | `touch-all` | Heartbeats this connection's reserved set — a fresh one holds nothing, so it always answers `TOUCHED_ALL 0` |
 | `watch` / `ignore` | Mutate this connection's watch list |
 | `reserve-mode` | Sets `fifo`/`weighted`/`weighted-fair` for this connection |
-| `peek-reserved` | Peeks a job this connection reserved |
+| `reserve-meta` | Puts the job's stats on this connection's `RESERVED` lines |
+| `peek-reserved`, `list-reserved` | Show jobs this connection reserved |
 | `list-tube-used`, `list-tubes-watched` | Report this connection's state |
 | `schedule-begin` / `-put` / `-commit` | A sync is staged on this connection; a one-shot can begin one but never commit it |
 
@@ -502,6 +533,12 @@ printf 'put 0 0 60 5 idp:unique-key\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 grp:batch-1\r\nhello\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 7 aft:batch-1\r\ncleanup\r\n' | nc -w 2 localhost 11300
 printf 'put 0 0 60 5 con:user-42:3\r\nhello\r\n' | nc -w 2 localhost 11300
+
+# Without tuber-cli, its stats-*, list-* and kick-buried are the same names here,
+# and options are name=value. Replies are YAML, with hyphenated names
+printf 'stats-idp emails welcome-user-42\r\n' | nc -w 1 localhost 11300
+printf 'list-jobs emails buried limit=20 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
+printf 'kick-buried emails 100 reason=Net::ReadTimeout\r\n' | nc -w 1 localhost 11300
 ```
 
 ### Connection-scoped commands
@@ -510,7 +547,8 @@ These have no working `tuber-cli` equivalent by design (see the trap above):
 
 ```bash
 # Bury a job this connection reserved
-bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND | BAD_FORMAT (no reasons before tuber 0.31.0)
+bury <id> <pri> [reason=<name>]\r\n   # BURIED | NOT_FOUND. reason (tuber 0.31.0) is one word,
+                                      # e.g. Net::ReadTimeout; on BAD_FORMAT, send it without
 
 # Release a reserved job back to ready (or delayed)
 release <id> <pri> <delay>\r\n        # RELEASED | BURIED | NOT_FOUND
@@ -524,10 +562,24 @@ touch <id>\r\n                        # TOUCHED | NOT_FOUND
 # already deleted/released/buried aren't in your reserved set.
 touch-all\r\n                         # TOUCHED_ALL <n>
 
+# Which jobs this connection still holds, with time-left (tuber 0.31.0).
+# Always all of them: one that isn't listed is no longer yours.
+list-reserved\r\n                     # OK <bytes>, then YAML, "- <id> key=value ..." lines
+
 # Watch set and reserve strategy
 watch <tube> [weight]\r\n             # WATCHING <count>
 ignore <tube>\r\n                     # WATCHING <count> | NOT_IGNORED
 reserve-mode fifo|weighted|weighted-fair\r\n  # RESERVE_MODE <mode> (USING <mode> before tuber 0.31.0) | BAD_FORMAT
+
+# The job's stats on every RESERVED line after this, so no stats-job call is
+# needed to learn its tube or how often it was tried. <bytes> is still the
+# body's alone. Tags appear only when set. Split on spaces, then at the first
+# `=`; values never hold a space. Find fields by key, not position, and ignore
+# keys you don't know.
+reserve-meta on|off\r\n               # RESERVE_META on|off; any other reply means no fields
+                                      # (older tuber: UNKNOWN_COMMAND; beanstalkd: BAD_FORMAT)
+# RESERVED 42 5 tube=fetch pri=100 delay=0 ttr=120 age=31 reserves=3 timeouts=0
+#   disconnects=0 loss-streak=0 releases=2 buries=0 kicks=0 group=import   (one line)
 
 # This connection's state
 peek-reserved\r\n                     # FOUND <id> <bytes> | NOT_FOUND
@@ -541,6 +593,43 @@ quit\r\n                              # close the connection
 hold. Lower than expected means some hit their TTR and went back to the queue —
 possibly already running elsewhere — and nothing else reports that. A batch
 worker heartbeating `600 … 600 … 598` has just learned its TTR is too tight.
+
+### Concurrency key settings
+
+Not connection-scoped, so a one-shot `nc` works. tuber-cli has no `con-set`;
+`tuber-cli stats-con` and `list-cons` show what's set. `-` clears a setting, and
+a setting not named stays as it is.
+
+```bash
+printf 'con-set shopify limit=4\r\n' | nc -w 1 localhost 11300
+# CON_SET limit=4 interval=0   (the values now in force)
+
+# Compare-and-set against the values in force. `-` expects no setting, so an
+# app can send its defaults on every connect without undoing a hand-tuned value.
+con-set shopify limit=4 if-limit=-\r\n   # CON_SET ... | CON_CHANGED limit=<n> interval=<ms> (nothing changed)
+con-set shopify limit=0\r\n              # pause: running jobs finish, none start
+```
+
+`reserve-meta` reports the key's `concurrency-limit` in force.
+
+### Rate key settings
+
+`interval` runs from 1 ms to a day; `-` clears it, and `0` is refused. tuber-cli
+has no `rate-set`; `tuber-cli stats-rate` and `list-rates` show what's set.
+
+```bash
+printf 'rate-set shopify interval=500\r\n' | nc -w 1 localhost 11300
+# RATE_SET interval=500   (now in force; 0 = none)
+
+# Compare-and-set: back off on a 429 without ten workers each doubling it.
+rate-set shopify interval=1000 if-interval=500\r\n   # RATE_SET ... | RATE_CHANGED interval=<ms> (nothing changed)
+rate-set shopify interval=-\r\n                      # no limit
+```
+
+A key waiting out its interval is skipped: `reserve` hands out other jobs,
+`reserve-batch` gets at most one of its jobs per interval, and `reserve-job`
+on one answers `NOT_FOUND`. `reserve-meta` reports the job's `rate-key` and
+the `rate-interval` in force.
 
 ### Batch commands
 
@@ -593,7 +682,10 @@ commands. Size batches from `max-put-batch` (1000) and `max-put-batch-bytes`
 - **Default tube** is `default` — no `use`/`watch` needed for it.
 - **`use` vs `watch`**: producers `use` a tube (where puts go), consumers
   `watch` tubes (where reserves come from). They're independent sets.
-- **TTR matters** — a reserved job auto-returns to ready after TTR expires.
+- **TTR matters** — a reserved job goes back to the queue when its TTR runs out
+  or its connection closes. Twice in a row and it waits 30 s first, then longer
+  each time, and the fifth time it's buried; `kick` starts it again (server
+  flags `--max-losses`, `--loss-delay`).
   Long jobs should `touch` (`tuber work` does it for you); batch workers should
   `touch-all`.
 - **Job IDs** are sequential integers starting from 1.
