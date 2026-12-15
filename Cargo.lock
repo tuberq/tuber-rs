@@ -1220,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "tuber-cli"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "tuber-lib"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "rcgen",
  "serde",
@@ -1243,7 +1243,7 @@ dependencies = [
 
 [[package]]
 name = "tuber-tui"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "anyhow",
  "clap",
