@@ -57,6 +57,16 @@ impl<'a> Fields<'a> {
         Self(yaml.lines().filter_map(|line| line.split_once(": ")).map(|(k, v)| (k.trim(), v.trim())).collect())
     }
 
+    /// The fields of a `list-jobs` line: `tube=emails pri=100`.
+    pub fn words(line: &'a str) -> Self {
+        Self(line.split(' ').filter_map(|word| word.split_once('=')).collect())
+    }
+
+    /// A field as it was sent, if it was.
+    pub fn take(&mut self, key: &str) -> Option<&'a str> {
+        self.0.remove(key)
+    }
+
     pub fn str(&mut self, key: &str) -> String {
         self.0.remove(key).unwrap_or("").trim_matches('"').to_string()
     }

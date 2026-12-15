@@ -3,8 +3,9 @@ use clap::{Parser, Subcommand};
 use std::fmt;
 use std::io::{Read, Write};
 use std::process::ExitCode;
+use tuber_lib::client::MAX_LIST_JOBS;
 use tuber_lib::schedule::{validate_sync, ScheduleEntry};
-use tuber_lib::{check_name, tag, Job, PutResult, Reserved, TuberClient};
+use tuber_lib::{check_name, check_reason, tag, BuriedFilter, Job, PutResult, Reserved, TuberClient};
 
 mod put_batch;
 mod schedule_file;
@@ -31,6 +32,13 @@ struct Cli {
 enum OutputFormat {
     Json,
     Text,
+}
+
+/// A state whose jobs can be listed. It has to be given, as it does to tuber,
+/// so that another can be added.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ListedState {
+    Buried,
 }
 
 #[derive(Subcommand)]
@@ -187,6 +195,48 @@ enum Command {
     KickJob {
         /// Job ID
         id: u64,
+    },
+
+    /// Kick a tube's buried jobs, oldest bury first, never its delayed ones (tuber 0.31.0)
+    ///
+    /// With --reason, only those buried for exactly that: once a bug is fixed,
+    /// the jobs it failed can be tried again and the rest left buried.
+    KickBuried {
+        /// Tube name
+        tube: String,
+
+        /// Maximum number of jobs to kick
+        #[arg(default_value = "1")]
+        count: u32,
+
+        /// Only jobs buried for this reason, as list-jobs shows it
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
+    /// List a tube's buried jobs: when, why, and each job's counts (tuber 0.31.0)
+    ///
+    /// Oldest bury first, and without the jobs' bodies: `peek <id>` gives one.
+    /// It lists up to 1000 at once. For the next page, give the last job's
+    /// buried_at as --after, until a page is empty.
+    ListJobs {
+        /// Tube name
+        tube: String,
+
+        /// The state to list. buried is the only one tuber lists.
+        state: ListedState,
+
+        /// The most jobs to list
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=MAX_LIST_JOBS as i64))]
+        limit: Option<u32>,
+
+        /// Only jobs buried after this time, such as 2026-12-15T14:00:00Z
+        #[arg(long, value_name = "TIME")]
+        after: Option<String>,
+
+        /// Only jobs buried for this reason, such as Net::ReadTimeout
+        #[arg(long)]
+        reason: Option<String>,
     },
 
     /// Reserve one specific job by ID, ignoring tube and watch list
@@ -461,6 +511,10 @@ fn prepare(command: &Command) -> anyhow::Result<Input> {
         | Command::Pause { tube, .. }
         | Command::Reserve { tube: Some(tube), .. }
         | Command::ReserveBatch { tube: Some(tube), .. } => check_name("tube name", tube)?,
+        Command::KickBuried { tube, reason, .. } | Command::ListJobs { tube, reason, .. } => {
+            check_name("tube name", tube)?;
+            reason.as_deref().map_or(Ok(()), check_reason)?;
+        }
         Command::StatsGroup { name } => check_name("group name", name)?,
         Command::StatsCon { key } => check_name("concurrency key", key)?,
         Command::StatsRate { key } => check_name("rate key", key)?,
@@ -658,6 +712,34 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::KickJob { id } => {
             client.kick_job(id).await?;
             output(&cli.format, &serde_json::json!({ "status": "kicked", "id": id }))?;
+        }
+
+        Command::KickBuried { tube, count, reason } => {
+            let kicked = client.kick_buried(&tube, count, reason.as_deref()).await?;
+            output(&cli.format, &serde_json::json!({ "kicked": kicked, "tube": tube }))?;
+        }
+
+        Command::ListJobs { tube, state: ListedState::Buried, limit, after, reason } => {
+            let filter = BuriedFilter { limit, after: after.as_deref(), reason: reason.as_deref() };
+            let jobs = match client.list_buried(&tube, &filter).await {
+                // The time is all of the command that isn't checked here.
+                Err(e @ tuber_lib::Error::BadFormat) if after.is_some() => {
+                    return Err(anyhow::Error::new(e)
+                        .context("--after takes a time with a zone, such as 2026-12-15T14:00:00Z"));
+                }
+                jobs => jobs?,
+            };
+            output(&cli.format, &jobs)?;
+            // A page cut short by --limit is what was asked for. One cut short
+            // by the server looks like the whole list.
+            if let (None, Some(last), true) = (limit, jobs.last(), jobs.len() >= MAX_LIST_JOBS as usize) {
+                eprintln!(
+                    "warning: {} jobs is the most tuber lists at once, so there may be more; \
+                     for those, add --after {}",
+                    jobs.len(),
+                    last.buried_at
+                );
+            }
         }
 
         Command::ReserveJob { id } => {

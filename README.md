@@ -67,6 +67,11 @@ tuber-cli delete 42
 tuber-cli kick 10 --tube emails
 tuber-cli kick-job 42
 
+# What failed, when and why, then retry only what a fix covers (tuber 0.31.0)
+tuber-cli list-jobs emails buried
+tuber-cli list-jobs emails buried --reason Net::ReadTimeout --after 2026-12-15T14:00:00Z
+tuber-cli kick-buried emails 1000 --reason Net::ReadTimeout
+
 # Peek at a job
 tuber-cli peek 42
 
@@ -112,6 +117,22 @@ bytes.
 the server sends a map, as in `stats-tube`'s `time-ready-within`, it's an object,
 its keys in seconds: `jq '.time_ready_within["30"]'` is how many jobs started
 within 30 seconds (tuber 0.25.0).
+
+`list-jobs` gives each buried job's id, `buried_at`, `bury_reason` (`null` if it
+was buried without one), counts and tags, oldest bury first, but not its body,
+which `peek` gives. How many failed for each reason:
+
+```bash
+tuber-cli list-jobs emails buried | jq -r '.[].bury_reason' | sort | uniq -c
+```
+
+It lists up to 1000 jobs at once, and warns on stderr when there may be more.
+For the next page, give the last job's `buried_at` as `--after`, until a page is
+empty; jobs can be kicked or deleted between pages. `kick-buried` takes the
+oldest first, and unlike `kick` it never takes delayed jobs. A reason comes from
+the worker that buried the job: `tuber work` gives one, the Ruby gem from 0.19.0
+can, and [tuber-lib](#tuber-lib) has `bury_with_reason`. Tuber gives its own to
+the jobs it buries, such as `timeout`.
 
 `list-cons` lists only keys with settings of their own. One that only jobs name
 (`--concurrency user-42`) isn't listed, as there may be one per user, but
@@ -266,7 +287,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
-- Buried job highlighting
+- Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried, to retry only those that failed for one reason (tuber 0.31.0)
 - Auto-reconnect on connection loss
 - Several servers at once, switched with `←` `→` or their number, each polled in the background so one in trouble shows in the server list while you watch another
 
@@ -339,6 +360,7 @@ TUBER_URLS=misc01,hetz01 tuber-tui  # or list them in the environment
 | `u` | Unpause the selected tube immediately |
 | `K` | Kick the selected tube — prompts for how many jobs |
 | `f` | Flush the selected tube — prompts for `buried` or `all` |
+| `b` | List the selected tube's [buried jobs](#buried-jobs) (tuber 0.31.0) |
 | `s` | Cycle sort: by name (default), then by size |
 | `e` | Show/hide empty tubes (no jobs in any state) |
 | `q` | Quit |
@@ -379,6 +401,38 @@ Pause durations are seconds by default, matching `tuber-cli pause --delay`.
 `0` unpauses. A paused tube carries a `PAUSED 12m` badge showing the time left,
 and stays on screen even when it has drained and empty tubes are hidden — a
 paused tube at zero is exactly the one you need to see.
+
+### Buried jobs
+
+`b` on a tube with buried jobs lists them in place of the tubes: when each was
+buried and why, how many times it has been reserved, and how many times buried.
+It needs tuber 0.31.0.
+
+```
+ emails · 53 buried ─────────────────────────────────────────────── [1-8 of 53]
+ 41 Net::ReadTimeout · 7 ActiveRecord::ConnectionTimeoutError · 2 more reasons
+ id  buried at (UTC)      reserves  buries  reason
+▌ 1  2026-12-15 17:13:46         1       1  Net::ReadTimeout
+  2  2026-12-15 17:13:46         1       1  Net::ReadTimeout
+  3  2026-12-15 17:13:46         1       1  no reason
+ ↑↓  r only this reason  K kick  Esc back  q quit
+```
+
+| Key | Action |
+|---|---|
+| `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move the cursor |
+| `r` | List only the jobs with the selected job's reason, or all of them again |
+| `K` | Kick the jobs listed, oldest first — prompts for how many |
+| `Esc` / `b` | Back to the tubes |
+
+`K` kicks what's listed. So once a bug is fixed, `r` on one of the jobs it failed
+and then `K` and Enter tries those again and leaves the rest buried; type `1`
+over the prompt's count to try one first. It never kicks delayed jobs, as `K` on
+the tube does when there are no buried ones.
+
+The server lists the oldest 1000. With more, the heading says how many there
+are, and a kick can still take them all. The list is refreshed every three
+seconds, or at the poll interval if that's longer, and straight after a kick.
 
 ### Several servers
 
@@ -545,6 +599,11 @@ own fields and tags, and returns the results of those put and, if one was
 refused, why: the server stops there. `put_batch_limits` gives the server's
 limits, and `None` from beanstalkd or a tuber before 0.18.0, where
 `put_batch` sends nothing and returns `UnknownCommand`.
+
+`bury_with_reason` says why a job failed, as one word such as an error's type.
+Tuber before 0.31.0 and beanstalkd take no reason, and there it buries the job
+without one. `list_buried` and `kick_buried` find and retry the jobs buried for
+a reason.
 
 Errors are `tuber_lib::Error`. Tuber's refusals (`NotFound`, `Draining`,
 `InternalError`, …) leave the connection usable. An I/O error, a timeout (30

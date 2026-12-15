@@ -1,3 +1,4 @@
+use crate::buried;
 use crate::theme::Background;
 use std::time::{Duration, Instant};
 use tuber_lib::model::{Snapshot, TubeStats};
@@ -37,6 +38,8 @@ pub enum PromptKind {
     Kick,
     /// A flush scope, parsed by [`parse_scope`].
     Flush,
+    /// As `Kick`, but of the jobs the buried-jobs view lists.
+    KickBuried,
 }
 
 pub enum Mode {
@@ -142,6 +145,9 @@ pub struct App {
     // not also change how the list is sorted or filtered.
     pub sort: SortMode,
     pub mode: Mode,
+    /// The list of one tube's buried jobs, while it's open in place of the
+    /// tubes. The tube is one of the server on screen.
+    pub buried: Option<buried::View>,
     pub hide_empty: bool,
     pub status: Option<Status>,
     /// Light or dark, for the band behind the selected row. Kept current by
@@ -162,6 +168,7 @@ impl App {
             active: 0,
             sort: SortMode::Name,
             mode: Mode::Normal,
+            buried: None,
             // Empty tubes are hidden by default: on a real server most tubes
             // are empty most of the time, and they crowd out the ones doing
             // work. Paused tubes stay visible even at zero — see pinned.
@@ -219,6 +226,7 @@ impl App {
     pub fn switch_server(&mut self, index: usize) {
         if index < self.servers.len() && index != self.active {
             self.active = index;
+            self.buried = None;
             self.reconcile_selection();
         }
     }

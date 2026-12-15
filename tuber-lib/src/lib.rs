@@ -50,8 +50,10 @@ pub mod schedule;
 mod tls;
 
 pub use addr::{Addr, HttpAddr};
-pub use client::{BatchJob, Job, PutBatch, PutBatchLimits, PutResult, ReserveMode, Reserved, TuberClient};
-pub use name::{check_name, tag};
+pub use client::{
+    BatchJob, BuriedFilter, Job, PutBatch, PutBatchLimits, PutResult, ReserveMode, Reserved, TuberClient,
+};
+pub use name::{check_name, check_reason, tag};
 pub use error::{Error, Result};
 
 const DEFAULT_HOST: &str = "localhost";

@@ -1,8 +1,8 @@
 use crate::addr::{Addr, HttpAddr};
 use crate::error::{Error, Result};
 use crate::http;
-use crate::model::{ConStats, GroupStats, IdpStats, JobStats, RateStats, ServerStats, Snapshot, TubeStats};
-use crate::name::{check_name, check_tag};
+use crate::model::{BuriedJob, ConStats, GroupStats, IdpStats, JobStats, RateStats, ServerStats, Snapshot, TubeStats};
+use crate::name::{check_name, check_reason, check_tag};
 use crate::parse::parse_yaml_list;
 use crate::schedule::{self, ScheduleEntry, ScheduleStats, ScheduleSyncError, SyncResult};
 use std::future::Future;
@@ -190,6 +190,24 @@ const PIPELINE: usize = 100;
 /// The most `con:` keys a snapshot asks about, and the most `rate:` keys. A
 /// server holds up to 10,000 of each, too many to ask for on every poll.
 const SNAPSHOT_KEYS: usize = 100;
+
+/// The most jobs [`TuberClient::list_buried`] lists at once.
+pub const MAX_LIST_JOBS: u32 = 1000;
+
+/// Which of a tube's buried jobs to list. The default is the first
+/// [`MAX_LIST_JOBS`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuriedFilter<'a> {
+    /// The most to list, 1 to [`MAX_LIST_JOBS`], which is also the default.
+    pub limit: Option<u32>,
+    /// Only those buried after this time, in RFC 3339 with a zone:
+    /// `2026-12-15T14:00:00Z`. To page through them all, give the last job's
+    /// [`buried_at`](crate::model::BuriedJob::buried_at), until a page is
+    /// empty. That works even if the job has since been kicked.
+    pub after: Option<&'a str>,
+    /// Only those buried for exactly this reason.
+    pub reason: Option<&'a str>,
+}
 
 /// The largest weight [`TuberClient::watch_weighted`] takes.
 pub const MAX_WATCH_WEIGHT: u32 = 9999;
@@ -661,6 +679,60 @@ impl TuberClient {
         self.expect_response("KICKED").await
     }
 
+    /// Kick at most `count` of a tube's buried jobs, oldest bury first, and
+    /// with a `reason` only those buried for exactly that (tuber 0.31.0).
+    /// Unlike [`kick`](Self::kick), it never kicks delayed jobs.
+    /// Sends: `kick-buried <tube> <count> [reason=<name>]\r\n` — expects:
+    /// `KICKED <count>\r\n`
+    pub async fn kick_buried(&mut self, tube: &str, count: u32, reason: Option<&str>) -> Result<u64> {
+        check_name("tube name", tube)?;
+        let mut command = format!("kick-buried {tube} {count}");
+        if let Some(reason) = reason {
+            check_reason(reason)?;
+            command.push_str(&format!(" reason={reason}"));
+        }
+        self.send_line(&command).await?;
+        self.read_u64_response("KICKED").await
+    }
+
+    /// A tube's buried jobs, oldest bury first, up to [`MAX_LIST_JOBS`] at
+    /// once (tuber 0.31.0). A tube that doesn't exist has none.
+    /// [`Error::BadFormat`] means `filter.after` isn't a time tuber can read:
+    /// the rest is checked here.
+    /// Sends: `list-jobs <tube> buried [limit=<n>] [after=<time>] [reason=<name>]\r\n`
+    /// — expects: `OK <bytes>\r\n<yaml>\r\n`
+    pub async fn list_buried(&mut self, tube: &str, filter: &BuriedFilter<'_>) -> Result<Vec<BuriedJob>> {
+        check_name("tube name", tube)?;
+        let mut command = format!("list-jobs {tube} buried");
+        if let Some(limit) = filter.limit {
+            if !(1..=MAX_LIST_JOBS).contains(&limit) {
+                return Err(Error::InvalidInput(format!("can't list {limit} jobs: it's 1 to {MAX_LIST_JOBS} at once")));
+            }
+            command.push_str(&format!(" limit={limit}"));
+        }
+        if let Some(after) = filter.after {
+            if after.is_empty() || !after.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Error::InvalidInput(format!("invalid time {after:?}")));
+            }
+            command.push_str(&format!(" after={after}"));
+        }
+        if let Some(reason) = filter.reason {
+            check_reason(reason)?;
+            command.push_str(&format!(" reason={reason}"));
+        }
+        self.send_line(&command).await?;
+        let body = self.read_ok_body().await?;
+        let mut jobs = Vec::new();
+        for line in parse_yaml_list(&body) {
+            match BuriedJob::from_line(&line) {
+                Some(job) => jobs.push(job),
+                // Skipping it would hide a job.
+                None => return Err(self.protocol(format!("unexpected line in a list of jobs: {line:?}")).await),
+            }
+        }
+        Ok(jobs)
+    }
+
     /// Enter drain mode: new `put`s are rejected with `DRAINING` while
     /// in-flight work is allowed to finish. Server-wide and persistent until
     /// [`undrain`](Self::undrain). Also triggered by `SIGUSR1`.
@@ -848,6 +920,24 @@ impl TuberClient {
     pub async fn bury(&mut self, id: u64, priority: u32) -> Result<()> {
         self.send_line(&format!("bury {id} {priority}")).await?;
         self.expect_response("BURIED").await
+    }
+
+    /// Bury a reserved job, and say why, as one word: an error's type, say.
+    /// `list_buried` and `kick_buried` can then pick out the jobs that failed
+    /// the same way.
+    ///
+    /// Tuber before 0.31.0 and beanstalkd take no reason, so there the job is
+    /// buried without it, at the cost of a second round trip. A reason that
+    /// isn't one ([`check_reason`]) is refused before anything is sent, and
+    /// the job is still reserved.
+    /// Sends: `bury <id> <priority> reason=<name>\r\n` — expects: `BURIED\r\n`
+    pub async fn bury_with_reason(&mut self, id: u64, priority: u32, reason: &str) -> Result<()> {
+        check_reason(reason)?;
+        self.send_line(&format!("bury {id} {priority} reason={reason}")).await?;
+        match self.expect_response("BURIED").await {
+            Err(Error::BadFormat) => self.bury(id, priority).await,
+            buried => buried,
+        }
     }
 
     /// Reset the TTR timer on a single reserved job.
@@ -2065,6 +2155,67 @@ mod tests {
         assert!(matches!(c.reserve_mode(ReserveMode::Weighted).await.unwrap_err(), Error::Protocol(_)));
         drop(c);
         server.await.unwrap();
+    }
+
+    /// Each part of the filter goes in the command only if it's given, and
+    /// what tuber would refuse isn't sent.
+    #[tokio::test]
+    async fn buried_jobs_are_listed_and_kicked_by_reason() {
+        let list = "---\n- 42 tube=emails buried-at=2026-12-15T14:03:11.4Z bury-reason=KeyError\n\
+                    - 57 tube=emails buried-at=2026-12-15T14:05:40Z\n";
+        let ok = format!("OK {}\r\n{list}", list.len());
+        let (addr, server) =
+            converse(&[ok.as_bytes(), b"OK 4\r\n---\n", b"KICKED 12", b"KICKED 3", b"UNKNOWN_COMMAND"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        let jobs = c.list_buried("emails", &BuriedFilter::default()).await.unwrap();
+        let read: Vec<_> = jobs.iter().map(|j| (j.id, j.bury_reason.as_deref())).collect();
+        assert_eq!(read, [(42, Some("KeyError")), (57, None)]);
+        let page = BuriedFilter { limit: Some(20), after: Some(&jobs[1].buried_at), reason: Some("Net::ReadTimeout") };
+        assert_eq!(c.list_buried("emails", &page).await.unwrap(), []);
+        assert_eq!(c.kick_buried("emails", 1000, Some("KeyError")).await.unwrap(), 12);
+        assert_eq!(c.kick_buried("emails", 3, None).await.unwrap(), 3);
+
+        for (what, filter) in [
+            ("limit 0", BuriedFilter { limit: Some(0), ..Default::default() }),
+            ("limit 1001", BuriedFilter { limit: Some(1001), ..Default::default() }),
+            ("a time with a space", BuriedFilter { after: Some("2026-12-15 14:00"), ..Default::default() }),
+            ("a message for a reason", BuriedFilter { reason: Some("timed out"), ..Default::default() }),
+        ] {
+            assert_refused(what, c.list_buried("emails", &filter).await);
+        }
+        assert_refused("a bad reason", c.kick_buried("emails", 1, Some("a\r\nflush-tube emails")).await);
+        assert_refused("a bad reason", c.bury_with_reason(1, 0, "timed out").await);
+
+        // Tuber before 0.31.0.
+        let err = c.list_buried("emails", &BuriedFilter::default()).await.unwrap_err();
+        assert!(matches!(err, Error::UnknownCommand), "{err:?}");
+        drop(c);
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "list-jobs emails buried",
+                "list-jobs emails buried limit=20 after=2026-12-15T14:05:40Z reason=Net::ReadTimeout",
+                "kick-buried emails 1000 reason=KeyError",
+                "kick-buried emails 3",
+                "list-jobs emails buried",
+            ]
+        );
+    }
+
+    /// A job that failed has to be buried whatever the server is, so one that
+    /// takes no reason gets the bury without it.
+    #[tokio::test]
+    async fn a_bury_with_a_reason_falls_back_to_one_without() {
+        let (addr, server) = converse(&[b"BURIED", b"BAD_FORMAT", b"BURIED", b"NOT_FOUND"]).await;
+        let mut c = TuberClient::connect(&addr).await.unwrap();
+        c.bury_with_reason(5, 100, "KeyError").await.unwrap();
+        c.bury_with_reason(6, 100, "KeyError").await.unwrap();
+        assert!(matches!(c.bury_with_reason(7, 100, "KeyError").await.unwrap_err(), Error::NotFound));
+        drop(c);
+        assert_eq!(
+            server.await.unwrap(),
+            ["bury 5 100 reason=KeyError", "bury 6 100 reason=KeyError", "bury 6 100", "bury 7 100 reason=KeyError"]
+        );
     }
 
     /// The worker's commands: finish a job by releasing it, steer reserves by
