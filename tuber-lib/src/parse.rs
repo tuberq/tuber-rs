@@ -66,6 +66,12 @@ impl<'a> Fields<'a> {
         self.0.remove(key).and_then(|v| v.parse().ok()).unwrap_or(0)
     }
 
+    /// A field an older server had another name for: `key`, or else `older`.
+    pub fn u64_renamed(&mut self, key: &str, older: &str) -> u64 {
+        let older = self.u64(older);
+        if self.0.contains_key(key) { self.u64(key) } else { older }
+    }
+
     pub fn f64(&mut self, key: &str) -> f64 {
         self.0.remove(key).and_then(|v| v.parse().ok()).unwrap_or(0.0)
     }

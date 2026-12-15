@@ -115,18 +115,23 @@ fn stats_it_does_not_know_are_passed_on() {
 /// or a pace.
 #[test]
 fn stats_con_and_stats_rate_show_a_keys_settings() {
-    let v = stats_json(
-        "---\nkey: \"shopify\"\nlimit: 4\nlimit-set: true\ninterval: 0\ninterval-left: 0\n\
-         running: 1\nready: 2\n",
-        &["stats-con", "shopify"],
-    );
-    assert_eq!(
-        v,
-        serde_json::json!({
-            "key": "shopify", "limit": 4, "limit_set": true, "interval": 0, "interval_left": 0,
-            "running": 1, "ready": 2,
-        })
-    );
+    // `running` is an older tuber's name for `reserved`.
+    for reserved in ["reserved", "running"] {
+        let v = stats_json(
+            &format!(
+                "---\nkey: \"shopify\"\nlimit: 4\nlimit-set: true\ninterval: 0\ninterval-left: 0\n\
+                 {reserved}: 1\nready: 2\n"
+            ),
+            &["stats-con", "shopify"],
+        );
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "key": "shopify", "limit": 4, "limit_set": true, "interval": 0, "interval_left": 0,
+                "reserved": 1, "ready": 2,
+            })
+        );
+    }
     let v = stats_json(
         "---\nkey: \"shopify\"\ninterval: 60000\ninterval-left: 59999\nready: 2\n",
         &["stats-rate", "shopify"],

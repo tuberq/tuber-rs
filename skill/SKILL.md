@@ -218,7 +218,7 @@ branch on the `duplicate` key. A dedup against a `BURIED` job also warns on
 stderr (both `tuber-cli put` and `tuber put`), still exiting 0: nothing was
 queued, and nothing runs until that job is kicked, so a put from cron that
 keeps hitting it drops its work every time. `stats-tube` counts these as
-`total_idp_dedups_buried`. A duplicate with a more urgent (lower)
+`total_deduped_buried`. A duplicate with a more urgent (lower)
 priority ratchets the existing job's priority down — never up; `stats-job`
 shows the result, and `tuber-cli put` reports the new priority as
 `"raised_pri"`.
