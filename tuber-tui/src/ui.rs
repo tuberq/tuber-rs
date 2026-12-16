@@ -543,7 +543,11 @@ fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'stat
                     (format!("  = {}", buried::kick_plan(n, kickable, reason)), Color::DarkGray)
                 }
                 (None, _) if !buf.is_empty() => ("  not a job count".to_string(), Color::Red),
-                _ => ("  how many".to_string(), Color::DarkGray),
+                (None, Some(kickable)) => {
+                    let all = u32::try_from(kickable.all()).unwrap_or(u32::MAX);
+                    (format!("  how many, of {}", buried::kick_plan(all, kickable, reason)), Color::DarkGray)
+                }
+                (_, None) => ("  how many".to_string(), Color::DarkGray),
             }
         }
         // Live from the snapshot for the same reason as kick, and doubly worth

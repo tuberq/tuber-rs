@@ -38,7 +38,7 @@ pub enum PromptKind {
     Kick,
     /// A flush scope, parsed by [`parse_scope`].
     Flush,
-    /// As `Kick`, but of the jobs the buried-jobs view lists.
+    /// As `Kick`, but of all the jobs the buried-jobs view lists.
     KickBuried,
 }
 

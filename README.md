@@ -422,7 +422,7 @@ It needs tuber 0.31.0.
 ▌ 1  2026-12-15 17:13:46         1       1  Net::ReadTimeout
   2  2026-12-15 17:13:46         1       1  Net::ReadTimeout
   3  2026-12-15 17:13:46         1       1  no reason
- ↑↓  Enter contents  r only this reason  K kick  Esc back  q quit
+ ↑↓  Enter contents  r only this reason  K kick  A kick all  Esc back  q quit
 ```
 
 | Key | Action |
@@ -430,13 +430,15 @@ It needs tuber 0.31.0.
 | `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move the cursor |
 | `Enter` | Open the selected job, to see its contents |
 | `r` | List only the jobs with the selected job's reason, or all of them again |
-| `K` | Kick the jobs listed, oldest first — prompts for how many |
+| `K` | Kick the selected job — asks first |
+| `A` | Kick all the jobs listed, oldest first — prompts for how many |
 | `Esc` / `b` | Back to the tubes |
 
-`K` kicks what's listed. So once a bug is fixed, `r` on one of the jobs it failed
-and then `K` and Enter tries those again and leaves the rest buried; type `1`
-over the prompt's count to try one first. It never kicks delayed jobs, as `K` on
-the tube does when there are no buried ones.
+So once a bug is fixed, `K` on one of the jobs it failed tries that one. If it
+works, `r` lists the rest that failed the same way, and `A` kicks those and
+leaves the others buried. `A` shows how many there are, and waits for you to type
+a number. Neither key kicks delayed jobs, as `K` on the tube does when there are
+no buried ones.
 
 The server lists the oldest 1000. With more, the heading says how many there
 are, and a kick can still take them all. The list is refreshed every three

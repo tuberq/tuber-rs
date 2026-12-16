@@ -1,7 +1,7 @@
 //! A tube's buried jobs, listed in place of the tubes: when each was buried,
 //! why, and how often it has been tried (tuber 0.31.0). The list can be
-//! narrowed to the jobs buried for one reason, and a kick there takes just
-//! those, oldest first. One of them can be opened, to see its contents.
+//! narrowed to the jobs buried for one reason. One job can be kicked, or all of
+//! those listed, oldest first, and one can be opened, to see its contents.
 
 use crate::app::App;
 use crate::job::JobView;
@@ -224,6 +224,7 @@ pub fn key_hints(view: &View, width: u16) -> Line<'static> {
     }
     if !view.listed().is_empty() {
         hints.push(hint("K", " kick", false));
+        hints.push(hint("A", " kick all", false));
     }
     hints.push(hint("Esc", " back", false));
     hints.push(hint("q", " quit", false));
@@ -518,6 +519,24 @@ mod tests {
         assert_eq!(kick_plan(5, Kickable::Exactly(0), None), "nothing to kick");
     }
 
+    /// Nothing is filled in, so the line has to say how many there are to type.
+    #[test]
+    fn the_kick_all_prompt_says_how_many_there_are() {
+        let mut app = app_listing(3, jobs(3, "KeyError"));
+        let line = |app: &mut App, buf: &str| {
+            let (kind, tube) = (crate::app::PromptKind::KickBuried, "q".to_string());
+            app.mode = crate::app::Mode::Prompt { kind, tube, buf: buf.to_string() };
+            draw(app, 80, 20).pop().unwrap()
+        };
+        assert!(line(&mut app, "").contains("how many, of 3 buried   Enter"), "{:?}", line(&mut app, ""));
+        assert!(line(&mut app, "2").contains("= 2 buried"));
+        assert!(line(&mut app, "x").contains("not a job count"));
+        view(&mut app).toggle_reason().unwrap();
+        assert!(line(&mut app, "").contains("how many, of 3 KeyError"));
+        view(&mut app).jobs = None;
+        assert!(line(&mut app, "").contains("how many   Enter"));
+    }
+
     #[test]
     fn the_view_shows_when_why_and_how_often() {
         let mut list = jobs(3, "Net::ReadTimeout");
@@ -533,7 +552,8 @@ mod tests {
         ] {
             assert!(screen.contains(expected), "no {expected:?} in\n{screen}");
         }
-        assert!(lines.last().unwrap().contains("r only this reason  K kick  Esc back"), "{:?}", lines.last());
+        let keys = "Enter contents  r only this reason  K kick  A kick all  Esc back  q quit";
+        assert!(lines.last().unwrap().contains(keys), "{:?}", lines.last());
         assert!(!screen.contains("Throughput"), "the pane is of the list of tubes:\n{screen}");
     }
 
