@@ -270,14 +270,19 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
                 app.set_status(why, false);
             }
         }
-        KeyCode::Char('K') => {
+        // One job, as with a job open. Kicking that one comes back to this
+        // list, so if `K` took all of it, `K` and Enter pressed for one job and
+        // again for the next would kick the first and then all the rest.
+        KeyCode::Char('K') => app.ask_about_job(JobAct::Kick),
+        KeyCode::Char('A') => {
             let tube = view.tube.clone();
             match app.kickable().map(buried::Kickable::all) {
                 None => app.set_status("No list of jobs to kick yet".to_string(), false),
                 Some(0) => app.set_status("No jobs left to kick".to_string(), false),
-                // Prefilled with all of them, as the tube's own kick is.
-                Some(all) => {
-                    app.mode = Mode::Prompt { kind: PromptKind::KickBuried, tube, buf: all.to_string() };
+                // Not prefilled, unlike the tube's own kick, so that Enter
+                // alone can't kick a list that was being gone through one by one.
+                Some(_) => {
+                    app.mode = Mode::Prompt { kind: PromptKind::KickBuried, tube, buf: String::new() };
                 }
             }
         }
@@ -290,7 +295,7 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
 }
 
 /// The keys of a job opened from that view. Esc goes back to the list rather
-/// than to the tubes, and `K` kicks this job rather than those listed.
+/// than to the tubes.
 fn handle_job_key(app: &mut App, key: KeyEvent) -> Action {
     let Some(view) = &mut app.buried else {
         return Action::None;
@@ -1175,13 +1180,17 @@ mod tests {
         assert_eq!(status(&app), ("q has no buried jobs".to_string(), false));
     }
 
-    /// What's listed is what's kicked: all the tube's buried jobs, or once the
+    /// What's listed is what `A` kicks: all the tube's buried jobs, or once the
     /// list is narrowed, only those with its reason.
     #[test]
-    fn a_kick_from_the_buried_jobs_takes_what_is_listed() {
+    fn kicking_them_all_takes_what_is_listed() {
         let kick = |app: &mut App| {
-            press(app, KeyCode::Char('K'));
-            assert_eq!(prompt(app).expect("no prompt").0, PromptKind::KickBuried);
+            press(app, KeyCode::Char('A'));
+            let (kind, _, buf) = prompt(app).expect("no prompt");
+            assert_eq!((kind, buf.as_str()), (PromptKind::KickBuried, ""));
+            assert_eq!(press(app, KeyCode::Enter), Action::None, "Enter alone kicked some");
+            let listed = app.kickable().unwrap().all();
+            type_in(app, &listed.to_string());
             press(app, KeyCode::Enter)
         };
         let mut app = app_on_buried();
@@ -1194,9 +1203,30 @@ mod tests {
         assert!(app.buried.is_some(), "the view closed, so there's no seeing what's left");
 
         // Esc closes the prompt first, and the view after.
-        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Char('A'));
         press(&mut app, KeyCode::Esc);
         assert!(prompt(&app).is_none() && app.buried.is_some());
+    }
+
+    /// `K` is the same key with a job open and on the list, where you are again
+    /// after using it. So it has to mean the same: one job, the one in hand.
+    #[test]
+    fn k_kicks_one_job_wherever_it_is_pressed() {
+        let mut app = app_on_buried();
+        let request = app.buried_request().unwrap();
+        let mut left = vec![buried_job(1, "KeyError"), buried_job(2, "Timeout"), buried_job(3, "KeyError")];
+        press(&mut app, KeyCode::Enter);
+        while let Some(id) = left.first().map(|job| job.id) {
+            assert_eq!(press(&mut app, KeyCode::Char('K')), Action::None, "{id} without asking");
+            assert!(prompt(&app).is_none(), "asked how many");
+            let one = Command::Job { act: JobAct::Kick, tube: "q".to_string(), id };
+            assert_eq!(press(&mut app, KeyCode::Enter), Action::Run(one));
+            left.remove(0);
+            app.set_buried(&request, left.clone());
+        }
+        press(&mut app, KeyCode::Char('K'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(status(&app), ("No job selected".to_string(), false));
     }
 
     /// With nothing listed there's nothing to count, so nothing to ask.
@@ -1204,17 +1234,20 @@ mod tests {
     fn there_is_no_kicking_a_list_that_is_empty_or_not_here_yet() {
         let mut app = app_on_buried();
         let request = app.buried_request().unwrap();
-        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Char('A'));
+        type_in(&mut app, "3");
         app.set_buried(&request, Vec::new());
         assert_eq!(press(&mut app, KeyCode::Enter), Action::None, "they went while the prompt was open");
         press(&mut app, KeyCode::Esc);
-        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Char('A'));
         assert!(prompt(&app).is_none());
 
         press(&mut app, KeyCode::Esc);
         press(&mut app, KeyCode::Char('b'));
-        press(&mut app, KeyCode::Char('K'));
-        assert!(prompt(&app).is_none(), "nothing is listed yet");
+        for key in ['A', 'K'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(matches!(app.mode, Mode::Normal), "nothing is listed yet");
+        }
     }
 
     /// The keys that act on a tube are for the list of them, where there's a

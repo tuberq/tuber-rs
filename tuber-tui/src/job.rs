@@ -110,10 +110,14 @@ impl App {
         Some(id)
     }
 
-    /// Ask whether to do `act` to the open job, if it's still buried.
+    /// Ask whether to do `act` to the job that's open, or with none open the
+    /// one under the cursor, if it's still buried.
     pub fn ask_about_job(&mut self, act: JobAct) {
         let Some(view) = &self.buried else { return };
-        let Some(id) = view.open.as_ref().map(|open| open.job.id) else { return };
+        let job = view.open.as_ref().map(|open| &open.job).or(view.selected_job());
+        let Some(id) = job.map(|job| job.id) else {
+            return self.set_status("No job selected".to_string(), false);
+        };
         match view.lists(id) {
             true => self.mode = Mode::Confirm { act, tube: view.tube.clone(), id },
             false => self.set_status(no_longer_buried(id), false),
