@@ -1,7 +1,8 @@
 //! One buried job, opened from the list of them: when and why it was buried,
-//! how often it has been tried, and its contents, laid out to be read.
+//! how often it has been tried, and its contents, laid out to be read. It can
+//! be kicked or deleted from here, on its own.
 
-use crate::app::{plural, App};
+use crate::app::{plural, App, JobAct, Mode};
 use crate::buried::{ruled, time_of, View};
 use crate::ui::{dim, fit_hints, format_bytes, hint, join_with, Hint};
 use ratatui::layout::Rect;
@@ -109,6 +110,16 @@ impl App {
         Some(id)
     }
 
+    /// Ask whether to do `act` to the open job, if it's still buried.
+    pub fn ask_about_job(&mut self, act: JobAct) {
+        let Some(view) = &self.buried else { return };
+        let Some(id) = view.open.as_ref().map(|open| open.job.id) else { return };
+        match view.lists(id) {
+            true => self.mode = Mode::Confirm { act, tube: view.tube.clone(), id },
+            false => self.set_status(no_longer_buried(id), false),
+        }
+    }
+
     /// What job `id` of server `server` holds, or why that isn't known. It's
     /// dropped if another job is open by now, or none is.
     pub fn set_contents(&mut self, server: usize, id: u64, contents: Result<Vec<u8>, String>) {
@@ -120,6 +131,11 @@ impl App {
             open.set_contents(contents);
         }
     }
+}
+
+/// Why nothing is done to job `id`. It's some worker's by now, or will be.
+pub fn no_longer_buried(id: u64) -> String {
+    format!("Job {id} is no longer buried")
 }
 
 /// `body` as lines to read: indented if it's JSON, and as it is otherwise.
@@ -266,14 +282,15 @@ fn wrap(line: &[Span<'static>], width: usize) -> Vec<Line<'static>> {
     rows
 }
 
-/// The job's keys.
-pub fn key_hints(width: u16) -> Line<'static> {
-    let hints = [
-        Hint::key("\u{2191}\u{2193}"),
-        hint("PgUp PgDn", " scroll", false),
-        hint("Esc", " back to the list", false),
-        hint("q", " quit", false),
-    ];
+/// The keys of `open`, the job that `view` has open.
+pub fn key_hints(view: &View, open: &JobView, width: u16) -> Line<'static> {
+    let mut hints = vec![Hint::key("\u{2191}\u{2193}"), hint("PgUp PgDn", " scroll", true)];
+    if view.lists(open.job.id) {
+        hints.push(hint("K", " kick", false));
+        hints.push(hint("d", " delete", false));
+    }
+    hints.push(hint("Esc", " back to the list", false));
+    hints.push(hint("q", " quit", false));
     fit_hints(&hints, width)
 }
 
@@ -490,6 +507,22 @@ mod tests {
         list(&mut app, &[2, 3]);
         let screen = draw(&app, 80, 24).concat();
         assert!(screen.contains("job 1") && screen.contains("no longer buried"), "{screen}");
+    }
+
+    /// What's asked names the job, as it may be one of many alike, and the keys
+    /// are offered only while they'd do something.
+    #[test]
+    fn kick_and_delete_are_offered_while_it_is_buried() {
+        let mut app = app_on_job();
+        let last = |app: &App| draw(app, 80, 24).pop().unwrap();
+        assert!(last(&app).contains("K kick  d delete  Esc back to the list  q quit"), "{:?}", last(&app));
+        app.ask_about_job(JobAct::Kick);
+        assert_eq!(last(&app), " Kick  job 1?   Enter confirm  Esc cancel");
+        app.ask_about_job(JobAct::Delete);
+        assert_eq!(last(&app), " Delete  job 1? There's no undo.   y confirm  Esc cancel");
+        app.mode = Mode::Normal;
+        list(&mut app, &[2]);
+        assert!(!last(&app).contains("kick") && !last(&app).contains("delete"), "{:?}", last(&app));
     }
 
     /// Scrolling past the end leaves nothing to scroll back through.

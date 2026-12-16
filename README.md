@@ -294,7 +294,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
-- Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried and what it holds, to retry only those that failed for one reason (tuber 0.31.0)
+- Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried and what it holds, to retry only those that failed for one reason, or retry or delete them one by one (tuber 0.31.0)
 - Auto-reconnect on connection loss
 - Several servers at once, switched with `←` `→` or their number, each polled in the background so one in trouble shows in the server list while you watch another
 
@@ -459,11 +459,19 @@ else is shown as it is, with control characters escaped.
      "gid://shop/User/1"
    ]
  }
- ↑↓  PgUp PgDn scroll  Esc back to the list  q quit
+ ↑↓  PgUp PgDn scroll  K kick  d delete  Esc back to the list  q quit
 ```
 
-The arrow, page, `Home` and `End` keys scroll it, and `Esc` goes back to the
-list. Only the first 256 KB of a bigger job is shown.
+| Key | Action |
+|---|---|
+| `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `Home` `End` | Scroll |
+| `K` | Kick this job — asks first |
+| `d` | Delete this job — asks first, and takes a `y`, as there's no undo |
+| `Esc` / `Enter` / `b` | Back to the list |
+
+After a kick or a delete, the list is back with the cursor on the next job.
+Neither touches a job that's no longer buried, as someone may have just retried
+it. Only the first 256 KB of a bigger job is shown.
 
 ### Several servers
 
