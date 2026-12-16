@@ -1,5 +1,6 @@
 mod app;
 mod buried;
+mod job;
 mod theme;
 mod ui;
 
@@ -103,6 +104,8 @@ enum PollMsg {
     Buried(buried::Request, Vec<BuriedJob>),
     BuriedError(buried::Request, String),
     NoListJobs(buried::Request),
+    /// What the opened job `id` holds, or why that couldn't be fetched.
+    Contents { server: usize, id: u64, contents: Result<Vec<u8>, String> },
     /// The system appearance changed, and the terminal is taken to have
     /// followed it.
     Background(theme::Background),
@@ -136,6 +139,8 @@ enum Action {
     None,
     Quit,
     Run(Command),
+    /// Fetch the contents of this job.
+    Peek(u64),
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
@@ -239,6 +244,9 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
     let Some(view) = &mut app.buried else {
         return Action::None;
     };
+    if view.open.is_some() {
+        return handle_job_key(app, key);
+    }
     match key.code {
         KeyCode::Char('q') => return Action::Quit,
         KeyCode::Esc | KeyCode::Char('b') => app.buried = None,
@@ -248,6 +256,10 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::PageDown => view.move_cursor(PAGE),
         KeyCode::Home => view.move_cursor(isize::MIN),
         KeyCode::End => view.move_cursor(isize::MAX),
+        KeyCode::Enter => match app.open_job() {
+            Some(id) => return Action::Peek(id),
+            None => app.set_status("No job selected".to_string(), false),
+        },
         KeyCode::Char('r') => {
             if let Err(why) = view.toggle_reason() {
                 app.set_status(why, false);
@@ -264,6 +276,31 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
                 }
             }
         }
+        KeyCode::Left | KeyCode::Char('h') => app.cycle_server(-1),
+        KeyCode::Right | KeyCode::Char('l') => app.cycle_server(1),
+        KeyCode::Char(c @ '1'..='9') => app.switch_server(c as usize - '1' as usize),
+        _ => {}
+    }
+    Action::None
+}
+
+/// The keys of a job opened from that view. Esc goes back to the list rather
+/// than to the tubes, and `K` does nothing: it kicks what's listed, oldest
+/// first, which need not be this one.
+fn handle_job_key(app: &mut App, key: KeyEvent) -> Action {
+    let Some(view) = &mut app.buried else {
+        return Action::None;
+    };
+    let scroll = |delta| view.open.iter().for_each(|open| open.scroll(delta));
+    match key.code {
+        KeyCode::Char('q') => return Action::Quit,
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('b') => view.open = None,
+        KeyCode::Up | KeyCode::Char('k') => scroll(-1),
+        KeyCode::Down | KeyCode::Char('j') => scroll(1),
+        KeyCode::PageUp => scroll(-PAGE),
+        KeyCode::PageDown => scroll(PAGE),
+        KeyCode::Home => scroll(isize::MIN),
+        KeyCode::End => scroll(isize::MAX),
         KeyCode::Left | KeyCode::Char('h') => app.cycle_server(-1),
         KeyCode::Right | KeyCode::Char('l') => app.cycle_server(1),
         KeyCode::Char(c @ '1'..='9') => app.switch_server(c as usize - '1' as usize),
@@ -447,6 +484,19 @@ fn spawn_command(server: usize, addr: String, command: Command, done: Arc<Notify
             Err(e) => (format!("{}: {e}", command.tube()), true),
         };
         let _ = tx.send(PollMsg::Status { server, msg, error }).await;
+    });
+}
+
+/// Fetch what job `id` holds. Once is enough, as a job's contents never change.
+fn spawn_peek(server: usize, addr: String, id: u64, tx: mpsc::Sender<PollMsg>) {
+    tokio::spawn(async move {
+        let job = async { TuberClient::connect(&addr).await?.peek(id).await }.await;
+        let contents = match job {
+            Ok(job) => Ok(job.body),
+            Err(tuber_lib::Error::NotFound) => Err("This job has been deleted".to_string()),
+            Err(e) => Err(format!("Can't fetch them: {e}")),
+        };
+        let _ = tx.send(PollMsg::Contents { server, id, contents }).await;
     });
 }
 
@@ -638,6 +688,7 @@ async fn run(
                     PollMsg::Buried(request, jobs) => app.set_buried(&request, jobs),
                     PollMsg::BuriedError(request, e) => app.set_buried_error(&request, e),
                     PollMsg::NoListJobs(request) => app.refuse_buried(&request),
+                    PollMsg::Contents { server, id, contents } => app.set_contents(server, id, contents),
                     PollMsg::Background(background) => app.background = background,
                 }
                 terminal.draw(|f| ui::render(f, &app))?;
@@ -660,6 +711,9 @@ async fn run(
                                 command_done.clone(),
                                 tx.clone(),
                             ),
+                            Action::Peek(id) => {
+                                spawn_peek(app.active, app.server().addr.clone(), id, tx.clone());
+                            }
                             Action::None => {}
                         }
                         true
@@ -1130,6 +1184,41 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
     }
 
+    /// Enter opens the job under the cursor, and Esc goes back a step at a
+    /// time: to the list, with the cursor where it was, then to the tubes.
+    #[test]
+    fn enter_opens_a_job_and_esc_goes_back_to_the_list() {
+        for back in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('b')] {
+            let mut app = app_on_buried();
+            press(&mut app, KeyCode::Down);
+            assert_eq!(press(&mut app, KeyCode::Enter), Action::Peek(2));
+            // These act on the list, and it isn't on screen.
+            for key in [KeyCode::Char('K'), KeyCode::Char('r'), KeyCode::Down, KeyCode::End] {
+                assert_eq!(press(&mut app, key), Action::None);
+                assert!(prompt(&app).is_none(), "{key:?}");
+            }
+            assert_eq!(press(&mut app, back), Action::None);
+            let view = app.buried.as_ref().expect("the list closed too");
+            assert!(view.open.is_none() && view.reason.is_none(), "{back:?}");
+            assert_eq!(view.selected_job().unwrap().id, 2);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.buried.is_none());
+        }
+        let mut app = app_on_buried();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
+    }
+
+    #[test]
+    fn enter_on_an_empty_list_opens_nothing() {
+        let mut app = app_on_buried();
+        let request = app.buried_request().unwrap();
+        app.set_buried(&request, Vec::new());
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert!(app.buried.as_ref().unwrap().open.is_none());
+        assert_eq!(status(&app), ("No job selected".to_string(), false));
+    }
+
     /// The view is of one server's tube, so it doesn't follow to another.
     #[test]
     fn switching_server_closes_the_buried_jobs() {
@@ -1204,5 +1293,23 @@ mod tests {
         assert!(rx.recv().await.is_none(), "still asking");
         assert_eq!(sent.recv().await.unwrap(), "list-jobs emails buried");
         assert_eq!(sent.recv().await.unwrap(), "hung up");
+    }
+
+    #[tokio::test]
+    async fn a_job_is_fetched_by_its_id() {
+        for (reply, expected) in [
+            ("FOUND 42 5\r\nhe\r\nl\r\n", Ok(b"he\r\nl".to_vec())),
+            ("NOT_FOUND\r\n", Err("This job has been deleted".to_string())),
+        ] {
+            let (addr, mut sent) = listing(reply).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            spawn_peek(3, addr, 42, tx);
+            match rx.recv().await {
+                Some(PollMsg::Contents { server: 3, id: 42, contents }) => assert_eq!(contents, expected),
+                _ => panic!("no contents"),
+            }
+            assert_eq!(sent.recv().await.unwrap(), "peek 42");
+            assert_eq!(sent.recv().await.unwrap(), "hung up");
+        }
     }
 }

@@ -120,10 +120,12 @@ within 30 seconds (tuber 0.25.0).
 
 `list-jobs` gives each buried job's id, `buried_at`, `bury_reason` (`null` if it
 was buried without one), counts and tags, oldest bury first, but not its body,
-which `peek` gives. How many failed for each reason:
+which `peek` gives. How many failed for each reason, and what one of them holds,
+if that's JSON:
 
 ```bash
 tuber-cli list-jobs emails buried | jq -r '.[].bury_reason' | sort | uniq -c
+tuber-cli peek 42 | jq '.body | fromjson'
 ```
 
 It lists up to 1000 jobs at once, and warns on stderr when there may be more.
@@ -292,7 +294,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
-- Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried, to retry only those that failed for one reason (tuber 0.31.0)
+- Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried and what it holds, to retry only those that failed for one reason (tuber 0.31.0)
 - Auto-reconnect on connection loss
 - Several servers at once, switched with `←` `→` or their number, each polled in the background so one in trouble shows in the server list while you watch another
 
@@ -420,12 +422,13 @@ It needs tuber 0.31.0.
 ▌ 1  2026-12-15 17:13:46         1       1  Net::ReadTimeout
   2  2026-12-15 17:13:46         1       1  Net::ReadTimeout
   3  2026-12-15 17:13:46         1       1  no reason
- ↑↓  r only this reason  K kick  Esc back  q quit
+ ↑↓  Enter contents  r only this reason  K kick  Esc back  q quit
 ```
 
 | Key | Action |
 |---|---|
 | `↑` `↓` / `k` `j`, `PgUp` `PgDn`, `Home` `End` | Move the cursor |
+| `Enter` | Open the selected job, to see its contents |
 | `r` | List only the jobs with the selected job's reason, or all of them again |
 | `K` | Kick the jobs listed, oldest first — prompts for how many |
 | `Esc` / `b` | Back to the tubes |
@@ -438,6 +441,29 @@ the tube does when there are no buried ones.
 The server lists the oldest 1000. With more, the heading says how many there
 are, and a kick can still take them all. The list is refreshed every three
 seconds, or at the poll interval if that's longer, and straight after a kick.
+
+`Enter` shows the selected job in place of the list: when and why it was buried,
+how often it has been tried, and what it holds. JSON is indented, and anything
+else is shown as it is, with control characters escaped.
+
+```
+ emails · job 42 ───────────────────────────────────────────────────────────────
+ buried    2026-12-15 17:13:46 UTC
+ reason    Net::ReadTimeout
+ tried     1 reserve · 1 bury
+ contents  60 bytes
+
+ {
+   "job_class": "WelcomeJob",
+   "arguments": [
+     "gid://shop/User/1"
+   ]
+ }
+ ↑↓  PgUp PgDn scroll  Esc back to the list  q quit
+```
+
+The arrow, page, `Home` and `End` keys scroll it, and `Esc` goes back to the
+list. Only the first 256 KB of a bigger job is shown.
 
 ### Several servers
 

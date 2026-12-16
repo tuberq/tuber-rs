@@ -334,6 +334,7 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
                 Line::from(vec![Span::styled(format!(" {whose}{}", status.msg), style)])
             }
             None => match &app.buried {
+                Some(view) if view.open.is_some() => crate::job::key_hints(area.width),
                 Some(view) => buried::key_hints(view, area.width),
                 None => key_hints(
                     app.sort.label(),
@@ -370,7 +371,7 @@ impl Hint {
     }
 }
 
-fn dim(text: &str) -> Span<'static> {
+pub(crate) fn dim(text: &str) -> Span<'static> {
     Span::styled(text.to_string(), Style::default().fg(Color::DarkGray))
 }
 
@@ -2237,7 +2238,7 @@ fn format_uptime(seconds: u64) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1}GB", bytes as f64 / 1_073_741_824.0)
     } else if bytes >= 1_048_576 {

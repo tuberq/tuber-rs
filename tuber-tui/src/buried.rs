@@ -1,9 +1,10 @@
 //! A tube's buried jobs, listed in place of the tubes: when each was buried,
 //! why, and how often it has been tried (tuber 0.31.0). The list can be
 //! narrowed to the jobs buried for one reason, and a kick there takes just
-//! those, oldest first.
+//! those, oldest first. One of them can be opened, to see its contents.
 
 use crate::app::App;
+use crate::job::JobView;
 use crate::ui::{band, elided, fit_hints, format_number, hint, join_with, row_line, Hint};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -38,11 +39,14 @@ pub struct View {
     /// The job the cursor is on. It's followed by id, as the rows move up
     /// when jobs above it are kicked.
     selected: Option<u64>,
+    /// The job on screen in place of the list, which is kept up to date
+    /// behind it.
+    pub open: Option<JobView>,
 }
 
 impl View {
     pub fn new(tube: String) -> Self {
-        Self { tube, reason: None, jobs: None, error: None, cursor: 0, selected: None }
+        Self { tube, reason: None, jobs: None, error: None, cursor: 0, selected: None, open: None }
     }
 
     fn listed(&self) -> &[BuriedJob] {
@@ -90,6 +94,12 @@ impl View {
         self.reason = Some(reason);
         self.set_jobs(same);
         Ok(())
+    }
+
+    /// Whether job `id` is still buried, as far as is known. It was listed, and
+    /// the jobs above it can only go, so it can't have been pushed off the end.
+    pub fn lists(&self, id: u64) -> bool {
+        self.jobs.as_ref().is_none_or(|jobs| jobs.iter().any(|job| job.id == id))
     }
 
     /// Whether the server may have more to list than it did.
@@ -182,7 +192,7 @@ pub fn kick_plan(count: u32, kickable: Kickable, reason: Option<&str>) -> String
 
 /// Seconds' worth of `buried-at`, as a person reads a time: the server sends
 /// `2026-12-15T14:03:11.482019553Z`, always in UTC.
-fn time_of(buried_at: &str) -> String {
+pub fn time_of(buried_at: &str) -> String {
     match buried_at.get(..19) {
         Some(time) => time.replacen('T', " ", 1),
         None => buried_at.to_string(),
@@ -204,6 +214,9 @@ fn tally(jobs: &[BuriedJob]) -> Vec<(Option<&str>, usize)> {
 /// The view's keys.
 pub fn key_hints(view: &View, width: u16) -> Line<'static> {
     let mut hints = vec![Hint::key("\u{2191}\u{2193}")];
+    if !view.listed().is_empty() {
+        hints.push(hint("Enter", " contents", false));
+    }
     if view.reason.is_some() {
         hints.push(hint("r", " all reasons", false));
     } else if view.selected_job().is_some_and(|job| job.bury_reason.is_some()) {
@@ -221,6 +234,9 @@ pub fn key_hints(view: &View, width: u16) -> Line<'static> {
 const CHROME: usize = 3;
 
 pub fn render(frame: &mut Frame, app: &App, view: &View, area: Rect) {
+    if let Some(open) = &view.open {
+        return crate::job::render(frame, view, open, area);
+    }
     let width = area.width as usize;
     let dim = Style::default().fg(Color::DarkGray);
     let jobs = view.listed();
@@ -276,7 +292,6 @@ pub fn render(frame: &mut Frame, app: &App, view: &View, area: Rect) {
 
 /// ` emails · 41 buried for Net::ReadTimeout ───── [1-20 of 41] `
 fn heading(app: &App, view: &View, width: usize, rows: usize, offset: usize) -> Line<'static> {
-    let dim = Style::default().fg(Color::DarkGray);
     let listed = view.listed().len();
     let count = match (app.kickable(), view.is_cut_short()) {
         (None, _) => "buried".to_string(),
@@ -288,9 +303,16 @@ fn heading(app: &App, view: &View, width: usize, rows: usize, offset: usize) -> 
     if let Some(reason) = &view.reason {
         title.push_str(&format!(" for {reason}"));
     }
-    let title = format!("{} ", elided(&title, width.saturating_sub(1)));
-    let place = match listed > rows {
-        true => format!(" [{}-{} of {listed}] ", offset + 1, (offset + rows).min(listed)),
+    ruled(&title, offset, rows, listed, width)
+}
+
+/// `title` and a rule across the rest of `width`, with the place in it of the
+/// `rows` rows from `offset`, when they aren't all `total` of them.
+pub fn ruled(title: &str, offset: usize, rows: usize, total: usize, width: usize) -> Line<'static> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let title = format!("{} ", elided(title, width.saturating_sub(1)));
+    let place = match total > rows {
+        true => format!(" [{}-{} of {total}] ", offset + 1, (offset + rows).min(total)),
         false => String::new(),
     };
     let rule = width.saturating_sub(title.chars().count());
