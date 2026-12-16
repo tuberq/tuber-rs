@@ -42,8 +42,21 @@ pub enum PromptKind {
     KickBuried,
 }
 
+/// What can be done to the job that's open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobAct {
+    Kick,
+    Delete,
+}
+
 pub enum Mode {
     Normal,
+    /// Asking whether to do `act` to job `id` of `tube`.
+    Confirm {
+        act: JobAct,
+        tube: String,
+        id: u64,
+    },
     /// Awaiting input for `tube`. `buf` is the raw keyed input.
     Prompt {
         kind: PromptKind,

@@ -1,11 +1,12 @@
 mod app;
 mod buried;
+mod job;
 mod theme;
 mod ui;
 
 use app::{
     flush_target, format_secs, kick_target, parse_count, parse_duration, parse_scope, plural, App,
-    FlushScope, Mode, PromptKind,
+    FlushScope, JobAct, Mode, PromptKind,
 };
 use clap::Parser;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind};
@@ -103,6 +104,8 @@ enum PollMsg {
     Buried(buried::Request, Vec<BuriedJob>),
     BuriedError(buried::Request, String),
     NoListJobs(buried::Request),
+    /// What the opened job `id` holds, or why that couldn't be fetched.
+    Contents { server: usize, id: u64, contents: Result<Vec<u8>, String> },
     /// The system appearance changed, and the terminal is taken to have
     /// followed it.
     Background(theme::Background),
@@ -114,6 +117,8 @@ enum Command {
     Pause { tube: String, delay: u32 },
     Kick { tube: String, bound: u32 },
     KickBuried { tube: String, bound: u32, reason: Option<String> },
+    /// One job of `tube`, if it's still buried.
+    Job { act: JobAct, tube: String, id: u64 },
     Flush { tube: String, scope: FlushScope },
 }
 
@@ -124,6 +129,7 @@ impl Command {
             Command::Pause { tube, .. }
             | Command::Kick { tube, .. }
             | Command::KickBuried { tube, .. }
+            | Command::Job { tube, .. }
             | Command::Flush { tube, .. } => tube,
         }
     }
@@ -136,13 +142,17 @@ enum Action {
     None,
     Quit,
     Run(Command),
+    /// Fetch the contents of this job.
+    Peek(u64),
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     // The prompt swallows everything, including `q` — otherwise typing a
     // duration could quit the app.
-    if matches!(app.mode, Mode::Prompt { .. }) {
-        return handle_prompt_key(app, key);
+    match app.mode {
+        Mode::Prompt { .. } => return handle_prompt_key(app, key),
+        Mode::Confirm { .. } => return handle_confirm_key(app, key),
+        Mode::Normal => {}
     }
     if app.buried.is_some() {
         return handle_buried_key(app, key);
@@ -239,6 +249,9 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
     let Some(view) = &mut app.buried else {
         return Action::None;
     };
+    if view.open.is_some() {
+        return handle_job_key(app, key);
+    }
     match key.code {
         KeyCode::Char('q') => return Action::Quit,
         KeyCode::Esc | KeyCode::Char('b') => app.buried = None,
@@ -248,6 +261,10 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::PageDown => view.move_cursor(PAGE),
         KeyCode::Home => view.move_cursor(isize::MIN),
         KeyCode::End => view.move_cursor(isize::MAX),
+        KeyCode::Enter => match app.open_job() {
+            Some(id) => return Action::Peek(id),
+            None => app.set_status("No job selected".to_string(), false),
+        },
         KeyCode::Char('r') => {
             if let Err(why) = view.toggle_reason() {
                 app.set_status(why, false);
@@ -268,6 +285,57 @@ fn handle_buried_key(app: &mut App, key: KeyEvent) -> Action {
         KeyCode::Right | KeyCode::Char('l') => app.cycle_server(1),
         KeyCode::Char(c @ '1'..='9') => app.switch_server(c as usize - '1' as usize),
         _ => {}
+    }
+    Action::None
+}
+
+/// The keys of a job opened from that view. Esc goes back to the list rather
+/// than to the tubes, and `K` kicks this job rather than those listed.
+fn handle_job_key(app: &mut App, key: KeyEvent) -> Action {
+    let Some(view) = &mut app.buried else {
+        return Action::None;
+    };
+    let scroll = |delta| view.open.iter().for_each(|open| open.scroll(delta));
+    match key.code {
+        KeyCode::Char('q') => return Action::Quit,
+        KeyCode::Esc | KeyCode::Enter | KeyCode::Char('b') => view.open = None,
+        KeyCode::Up | KeyCode::Char('k') => scroll(-1),
+        KeyCode::Down | KeyCode::Char('j') => scroll(1),
+        KeyCode::PageUp => scroll(-PAGE),
+        KeyCode::PageDown => scroll(PAGE),
+        KeyCode::Home => scroll(isize::MIN),
+        KeyCode::End => scroll(isize::MAX),
+        KeyCode::Char('K') => app.ask_about_job(JobAct::Kick),
+        KeyCode::Char('d') => app.ask_about_job(JobAct::Delete),
+        KeyCode::Left | KeyCode::Char('h') => app.cycle_server(-1),
+        KeyCode::Right | KeyCode::Char('l') => app.cycle_server(1),
+        KeyCode::Char(c @ '1'..='9') => app.switch_server(c as usize - '1' as usize),
+        _ => {}
+    }
+    Action::None
+}
+
+/// The keys while asking whether to kick or delete a job. Saying yes closes
+/// the job, so that the list is there to go on with: the cursor moves to the
+/// next job when this one leaves it.
+fn handle_confirm_key(app: &mut App, key: KeyEvent) -> Action {
+    let Mode::Confirm { act, tube, id } = &app.mode else {
+        return Action::None;
+    };
+    let yes = match act {
+        JobAct::Kick => key.code == KeyCode::Enter,
+        JobAct::Delete => matches!(key.code, KeyCode::Char('y' | 'Y')),
+    };
+    if yes {
+        let command = Command::Job { act: *act, tube: tube.clone(), id: *id };
+        app.mode = Mode::Normal;
+        if let Some(view) = &mut app.buried {
+            view.open = None;
+        }
+        return Action::Run(command);
+    }
+    if key.code == KeyCode::Esc {
+        app.mode = Mode::Normal;
     }
     Action::None
 }
@@ -410,6 +478,24 @@ async fn run_command(client: &mut TuberClient, command: &Command) -> tuber_lib::
             let why = reason.as_ref().map(|reason| format!(" buried for {reason}")).unwrap_or_default();
             Ok(format!("{tube}: kicked {kicked} job{}{why}", plural(kicked as usize)))
         }
+        // Asked of the server, as the list can be seconds old: the job may have
+        // been kicked since, and a delete would take it from under its worker.
+        Command::Job { act, tube, id } => {
+            match client.stats_job(*id).await {
+                Ok(job) if job.state == "buried" => {}
+                Ok(_) | Err(tuber_lib::Error::NotFound) => return Ok(job::no_longer_buried(*id)),
+                Err(e) => return Err(e),
+            }
+            let done = match act {
+                JobAct::Kick => client.kick_job(*id).await.map(|()| "kicked"),
+                JobAct::Delete => client.delete(*id).await.map(|()| "deleted"),
+            };
+            match done {
+                Ok(done) => Ok(format!("{tube}: {done} job {id}")),
+                Err(tuber_lib::Error::NotFound) => Ok(job::no_longer_buried(*id)),
+                Err(e) => Err(e),
+            }
+        }
         // Both flushes name their tube in the command, so neither needs a
         // `use`. A server without the extension answers UNKNOWN_COMMAND, which
         // the client raises as an error and `spawn_command` shows in red.
@@ -447,6 +533,19 @@ fn spawn_command(server: usize, addr: String, command: Command, done: Arc<Notify
             Err(e) => (format!("{}: {e}", command.tube()), true),
         };
         let _ = tx.send(PollMsg::Status { server, msg, error }).await;
+    });
+}
+
+/// Fetch what job `id` holds. Once is enough, as a job's contents never change.
+fn spawn_peek(server: usize, addr: String, id: u64, tx: mpsc::Sender<PollMsg>) {
+    tokio::spawn(async move {
+        let job = async { TuberClient::connect(&addr).await?.peek(id).await }.await;
+        let contents = match job {
+            Ok(job) => Ok(job.body),
+            Err(tuber_lib::Error::NotFound) => Err("This job has been deleted".to_string()),
+            Err(e) => Err(format!("Can't fetch them: {e}")),
+        };
+        let _ = tx.send(PollMsg::Contents { server, id, contents }).await;
     });
 }
 
@@ -638,6 +737,7 @@ async fn run(
                     PollMsg::Buried(request, jobs) => app.set_buried(&request, jobs),
                     PollMsg::BuriedError(request, e) => app.set_buried_error(&request, e),
                     PollMsg::NoListJobs(request) => app.refuse_buried(&request),
+                    PollMsg::Contents { server, id, contents } => app.set_contents(server, id, contents),
                     PollMsg::Background(background) => app.background = background,
                 }
                 terminal.draw(|f| ui::render(f, &app))?;
@@ -660,6 +760,9 @@ async fn run(
                                 command_done.clone(),
                                 tx.clone(),
                             ),
+                            Action::Peek(id) => {
+                                spawn_peek(app.active, app.server().addr.clone(), id, tx.clone());
+                            }
                             Action::None => {}
                         }
                         true
@@ -936,7 +1039,7 @@ mod tests {
     fn prompt(app: &App) -> Option<(PromptKind, String, String)> {
         match &app.mode {
             Mode::Prompt { kind, tube, buf } => Some((*kind, tube.clone(), buf.clone())),
-            Mode::Normal => None,
+            Mode::Normal | Mode::Confirm { .. } => None,
         }
     }
 
@@ -1130,6 +1233,140 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
     }
 
+    /// Enter opens the job under the cursor, and Esc goes back a step at a
+    /// time: to the list, with the cursor where it was, then to the tubes.
+    #[test]
+    fn enter_opens_a_job_and_esc_goes_back_to_the_list() {
+        for back in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('b')] {
+            let mut app = app_on_buried();
+            press(&mut app, KeyCode::Down);
+            assert_eq!(press(&mut app, KeyCode::Enter), Action::Peek(2));
+            // These move or narrow the list, and it isn't on screen.
+            for key in [KeyCode::Char('r'), KeyCode::Down, KeyCode::End] {
+                assert_eq!(press(&mut app, key), Action::None);
+            }
+            assert_eq!(press(&mut app, back), Action::None);
+            let view = app.buried.as_ref().expect("the list closed too");
+            assert!(view.open.is_none() && view.reason.is_none(), "{back:?}");
+            assert_eq!(view.selected_job().unwrap().id, 2);
+            press(&mut app, KeyCode::Esc);
+            assert!(app.buried.is_none());
+        }
+        let mut app = app_on_buried();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Action::Quit);
+    }
+
+    /// The job on screen is the one kicked or deleted, wherever it is in the
+    /// list, and the list is back for the next.
+    #[test]
+    fn an_open_job_can_be_kicked_or_deleted() {
+        for (key, yes, act) in [
+            (KeyCode::Char('K'), KeyCode::Enter, JobAct::Kick),
+            (KeyCode::Char('d'), KeyCode::Char('y'), JobAct::Delete),
+        ] {
+            let mut app = app_on_buried();
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(press(&mut app, key), Action::None, "{act:?} without asking");
+            assert!(matches!(app.mode, Mode::Confirm { .. }));
+            press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.mode, Mode::Normal));
+            assert!(app.buried.as_ref().unwrap().open.is_some(), "Esc closed the job too");
+
+            press(&mut app, key);
+            let command = Command::Job { act, tube: "q".to_string(), id: 2 };
+            assert_eq!(press(&mut app, yes), Action::Run(command));
+            assert!(matches!(app.mode, Mode::Normal));
+            assert!(app.buried.as_ref().unwrap().open.is_none());
+
+            let request = app.buried_request().unwrap();
+            app.set_buried(&request, vec![buried_job(1, "KeyError"), buried_job(3, "KeyError")]);
+            assert_eq!(app.buried.as_ref().unwrap().selected_job().unwrap().id, 3, "not on to the next job");
+        }
+    }
+
+    /// Enter is what opened the job, so one press too many mustn't delete it.
+    #[test]
+    fn only_y_deletes_a_job() {
+        let mut app = app_on_buried();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('d'));
+        for key in [KeyCode::Enter, KeyCode::Char('d'), KeyCode::Char('q'), KeyCode::Char('2'), KeyCode::Right] {
+            assert_eq!(press(&mut app, key), Action::None, "{key:?}");
+            assert!(matches!(app.mode, Mode::Confirm { .. }), "{key:?}");
+        }
+        // And there's no deleting from the list, where you can't see what it is.
+        let mut app = app_on_buried();
+        assert_eq!(press(&mut app, KeyCode::Char('d')), Action::None);
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn a_job_that_is_no_longer_buried_is_left_alone() {
+        let mut app = app_on_buried();
+        press(&mut app, KeyCode::Enter);
+        let request = app.buried_request().unwrap();
+        app.set_buried(&request, vec![buried_job(2, "Timeout")]);
+        for key in ['K', 'd'] {
+            press(&mut app, KeyCode::Char(key));
+            assert!(matches!(app.mode, Mode::Normal), "{key}");
+            assert_eq!(status(&app), ("Job 1 is no longer buried".to_string(), false));
+        }
+    }
+
+    /// What's on screen can be seconds old, so the server has the last word
+    /// on whether the job is still buried.
+    #[tokio::test]
+    async fn a_job_is_kicked_or_deleted_only_if_it_is_still_buried() {
+        let run = |act, state: &'static str, reply: &'static str| async move {
+            let (addr, mut sent) = replying(move |command| match command.split(' ').next() {
+                Some("stats-job") if state.is_empty() => "NOT_FOUND\r\n".to_string(),
+                Some("stats-job") => {
+                    let stats = format!("---\nid: 42\nstate: {state}\n");
+                    format!("OK {}\r\n{stats}\r\n", stats.len())
+                }
+                _ => reply.to_string(),
+            })
+            .await;
+            let mut client = TuberClient::connect(&addr).await.unwrap();
+            let command = Command::Job { act, tube: "q".to_string(), id: 42 };
+            let said = run_command(&mut client, &command).await.map_err(|e| e.to_string());
+            drop(client);
+            let mut commands = Vec::new();
+            while let Some(command) = sent.recv().await.filter(|command| command != "hung up") {
+                commands.push(command);
+            }
+            (said, commands)
+        };
+        let gone = Ok("Job 42 is no longer buried".to_string());
+
+        let (said, sent) = run(JobAct::Kick, "buried", "KICKED\r\n").await;
+        assert_eq!((said, sent[1].as_str()), (Ok("q: kicked job 42".to_string()), "kick-job 42"));
+        let (said, sent) = run(JobAct::Delete, "buried", "DELETED\r\n").await;
+        assert_eq!((said, sent[1].as_str()), (Ok("q: deleted job 42".to_string()), "delete 42"));
+        // It went between the one command and the other.
+        assert_eq!(run(JobAct::Delete, "buried", "NOT_FOUND\r\n").await.0, gone);
+
+        for state in ["ready", "reserved", "delayed", ""] {
+            for act in [JobAct::Kick, JobAct::Delete] {
+                let (said, sent) = run(act, state, "DELETED\r\n").await;
+                assert_eq!(said, gone, "{act:?} {state}");
+                assert_eq!(sent, ["stats-job 42"], "{act:?} {state}");
+            }
+        }
+    }
+
+    #[test]
+    fn enter_on_an_empty_list_opens_nothing() {
+        let mut app = app_on_buried();
+        let request = app.buried_request().unwrap();
+        app.set_buried(&request, Vec::new());
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert!(app.buried.as_ref().unwrap().open.is_none());
+        assert_eq!(status(&app), ("No job selected".to_string(), false));
+    }
+
     /// The view is of one server's tube, so it doesn't follow to another.
     #[test]
     fn switching_server_closes_the_buried_jobs() {
@@ -1144,22 +1381,30 @@ mod tests {
         }
     }
 
-    /// Answers each command on each connection with `reply`, and reports it.
+    /// As [`replying`], with the one reply to everything.
     async fn listing(reply: &'static str) -> (String, mpsc::UnboundedReceiver<String>) {
+        replying(move |_| reply.to_string()).await
+    }
+
+    /// Answers each command on each connection as `reply` says, and reports it.
+    async fn replying(
+        reply: impl Fn(&str) -> String + Clone + Send + 'static,
+    ) -> (String, mpsc::UnboundedReceiver<String>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let (sent, received) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let sent = sent.clone();
+                let (sent, reply) = (sent.clone(), reply.clone());
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(stream);
                     let mut line = String::new();
                     while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let answer = reply(line.trim_end());
                         let _ = sent.send(line.trim_end().to_string());
                         line.clear();
-                        let _ = stream.write_all(reply.as_bytes()).await;
+                        let _ = stream.write_all(answer.as_bytes()).await;
                     }
                     let _ = sent.send("hung up".to_string());
                 });
@@ -1204,5 +1449,23 @@ mod tests {
         assert!(rx.recv().await.is_none(), "still asking");
         assert_eq!(sent.recv().await.unwrap(), "list-jobs emails buried");
         assert_eq!(sent.recv().await.unwrap(), "hung up");
+    }
+
+    #[tokio::test]
+    async fn a_job_is_fetched_by_its_id() {
+        for (reply, expected) in [
+            ("FOUND 42 5\r\nhe\r\nl\r\n", Ok(b"he\r\nl".to_vec())),
+            ("NOT_FOUND\r\n", Err("This job has been deleted".to_string())),
+        ] {
+            let (addr, mut sent) = listing(reply).await;
+            let (tx, mut rx) = mpsc::channel(4);
+            spawn_peek(3, addr, 42, tx);
+            match rx.recv().await {
+                Some(PollMsg::Contents { server: 3, id: 42, contents }) => assert_eq!(contents, expected),
+                _ => panic!("no contents"),
+            }
+            assert_eq!(sent.recv().await.unwrap(), "peek 42");
+            assert_eq!(sent.recv().await.unwrap(), "hung up");
+        }
     }
 }

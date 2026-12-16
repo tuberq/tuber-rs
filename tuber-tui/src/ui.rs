@@ -1,5 +1,6 @@
 use crate::buried;
 use crate::app::{
+    JobAct,
     flush_plan, format_secs, kick_plan, kick_target, parse_count, parse_duration, parse_scope,
     plural, App, Mode, PromptKind, Selection, Server, ServerRates,
 };
@@ -316,6 +317,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
     let line = match &app.mode {
         Mode::Prompt { kind, tube, buf } => prompt_line(app, *kind, tube, buf),
+        Mode::Confirm { act, id, .. } => confirm_line(*act, *id),
         Mode::Normal => match app.live_status() {
             Some(status) => {
                 let style = if status.error {
@@ -334,7 +336,10 @@ fn render_key_row(frame: &mut Frame, app: &App, area: Rect, hidden: usize) {
                 Line::from(vec![Span::styled(format!(" {whose}{}", status.msg), style)])
             }
             None => match &app.buried {
-                Some(view) => buried::key_hints(view, area.width),
+                Some(view) => match &view.open {
+                    Some(open) => crate::job::key_hints(view, open, area.width),
+                    None => buried::key_hints(view, area.width),
+                },
                 None => key_hints(
                     app.sort.label(),
                     hidden,
@@ -370,7 +375,7 @@ impl Hint {
     }
 }
 
-fn dim(text: &str) -> Span<'static> {
+pub(crate) fn dim(text: &str) -> Span<'static> {
     Span::styled(text.to_string(), Style::default().fg(Color::DarkGray))
 }
 
@@ -464,10 +469,25 @@ pub(crate) fn fit_hints(hints: &[Hint], width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The prompt's badge: what Enter is about to do.
+fn badge(text: &'static str, colour: Color) -> Span<'static> {
+    Span::styled(text, Style::default().fg(Color::Black).bg(colour).add_modifier(Modifier::BOLD))
+}
+
+/// The row that asks whether to do `act` to job `id`. A delete takes `y`, as
+/// Enter is what opened the job and is easily pressed once too often.
+fn confirm_line(act: JobAct, id: u64) -> Line<'static> {
+    let (badge, ask, key) = match act {
+        JobAct::Kick => (badge(" Kick ", Color::Cyan), format!(" job {id}?"), "Enter"),
+        JobAct::Delete => (badge(" Delete ", Color::Red), format!(" job {id}? There's no undo."), "y"),
+    };
+    Line::from(vec![badge, Span::raw(ask), dim(&format!("   {key} confirm  Esc cancel"))])
+}
+
 /// One prompt row: a coloured badge, what is being asked, the buffer with a
 /// cursor, and a hint reading back what Enter will do.
 fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'static> {
-    let (badge, badge_bg, ask) = match kind {
+    let (what, colour, ask) = match kind {
         PromptKind::Pause => (" Pause ", Color::Yellow, "for"),
         PromptKind::Kick | PromptKind::KickBuried => (" Kick ", Color::Cyan, "up to"),
         // Red, alone among the three: this is the one prompt whose Enter
@@ -476,10 +496,7 @@ fn prompt_line(app: &App, kind: PromptKind, tube: &str, buf: &str) -> Line<'stat
     };
 
     let mut spans = vec![
-        Span::styled(
-            badge,
-            Style::default().fg(Color::Black).bg(badge_bg).add_modifier(Modifier::BOLD),
-        ),
+        badge(what, colour),
         Span::raw(format!(" {tube} {ask}: ")),
         // Reset, not White: what you have typed has to be the most legible thing
         // on the line, and White is invisible on a light terminal.
@@ -2237,7 +2254,7 @@ fn format_uptime(seconds: u64) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_073_741_824 {
         format!("{:.1}GB", bytes as f64 / 1_073_741_824.0)
     } else if bytes >= 1_048_576 {
