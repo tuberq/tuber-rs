@@ -2035,6 +2035,47 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
         ]),
     });
 
+    // How busy the threads and the queue's engine were over the last minute
+    // (tuber 0.35.0). Past 70%, tuber's docs say another thread would help,
+    // unless the engine is near 100%: every command goes through it, on one
+    // thread at a time, so then batches help and threads don't. Its alert
+    // takes the engine under 80% as well under 100.
+    if server.threads > 0 {
+        const THREADS_BUSY: u64 = 70;
+        const ENGINE_NEAR_FULL: u64 = 80;
+        let busy = server.threads_busy_percent > THREADS_BUSY;
+        let engine_bound = busy && server.engine_busy_percent >= ENGINE_NEAR_FULL;
+        let dim = Style::default().fg(Color::DarkGray);
+        let warn = |on: bool| match on {
+            true => Style::default().fg(Color::Yellow),
+            false => Style::default(),
+        };
+        let mut threads = vec![
+            pair(
+                server.threads.to_string(),
+                if server.threads == 1 { "thread" } else { "threads" },
+            ),
+            vec![
+                Span::styled(format!("{}%", server.threads_busy_percent), warn(busy)),
+                Span::styled(" busy", dim),
+            ],
+            vec![
+                Span::styled("engine ", dim),
+                Span::styled(format!("{}%", server.engine_busy_percent), warn(engine_bound)),
+            ],
+        ];
+        if busy {
+            threads.push(vec![Span::styled(
+                match engine_bound {
+                    true => "batches would help, not threads",
+                    false => "another thread would help",
+                },
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )]);
+        }
+        lines.push(DetailLine { label: "threads", spans: joined(threads) });
+    }
+
     lines.push(DetailLine {
         label: "commands",
         spans: joined(vec![
@@ -3034,10 +3075,15 @@ mod tests {
         server.cmd_put_batch = 999_949;
         server.cmd_reserve_batch = 999_949;
         server.cmd_delete_batch = 999_949;
-        let lines = draw_frame(&app, 80, 34);
+        // The longest threads line: two-digit threads, both at 100%, and the
+        // longer of the two hints.
+        server.threads = 64;
+        server.threads_busy_percent = 100;
+        server.engine_busy_percent = 100;
+        let lines = draw_frame(&app, 80, 36);
         let pane_labels = [
             "rates", "memory", "schedule", "disk", "wal", "toast", "lost", "requeued", "cleanup", "clients",
-            "batches", "tuning",
+            "batches", "tuning", "threads",
         ];
         for label in pane_labels {
             let content = detail_line(&lines, label)
@@ -3269,6 +3315,39 @@ mod tests {
         assert!(detail_line(&lines, "tuning").unwrap().contains("2.2M jobs ever"));
     }
 
+    /// How busy tuber 0.35.0's threads and engine were over the last minute,
+    /// and past 70%, what tuber's docs say would help: another thread, or
+    /// batches when the engine, which runs on one thread, is near 100%.
+    #[test]
+    fn the_server_pane_says_when_another_thread_would_help() {
+        let threads = |threads: u64, busy: u64, engine: u64| {
+            let server = ServerStats::from_yaml(&format!(
+                "version: tuber 0.35.0\nthreads: {threads}\nthreads-busy-percent: {busy}\n\
+                 engine-busy-percent: {engine}\n"
+            ));
+            let mut app = App::new(vec!["test:11300".to_string()]);
+            app.update(0, Snapshot::new(server, sample_tubes()));
+            app.server_mut().selected = Some(Selection::Server);
+            detail_line(&draw_frame(&app, 100, 40), "threads")
+        };
+        let line = |t, b, e| threads(t, b, e).expect("no threads line");
+        assert_eq!(line(1, 12, 3), "1 thread \u{b7} 12% busy \u{b7} engine 3%");
+        // Over 70, not at it.
+        assert_eq!(line(1, 70, 60), "1 thread \u{b7} 70% busy \u{b7} engine 60%");
+        assert_eq!(
+            line(2, 74, 31),
+            "2 threads \u{b7} 74% busy \u{b7} engine 31% \u{b7} another thread would help"
+        );
+        assert_eq!(
+            line(2, 95, 80),
+            "2 threads \u{b7} 95% busy \u{b7} engine 80% \u{b7} batches would help, not threads"
+        );
+        // Older tubers don't say.
+        let mut app = busy_server_app();
+        app.server_mut().selected = Some(Selection::Server);
+        assert_eq!(detail_line(&draw_frame(&app, 100, 40), "threads"), None);
+    }
+
     /// A group whose `aft:` jobs wait on a buried job is stuck until someone
     /// kicks or deletes it, so tuber 0.34.1's count of them is in red beside
     /// the buried total, and absent at 0, as paused tubes are.
@@ -3296,6 +3375,7 @@ mod tests {
         snap.server.current_schedules = 9;
         snap.server.tcp_keepalive = 60;
         snap.server.puts_refused_memory = 1;
+        snap.server.threads = 1;
         snap.cons = vec![con("api", 4, 1, 2)];
         snap.rates = vec![rate("api", 500, 0, 2)];
         snap.keys_omitted = 1;

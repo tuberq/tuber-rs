@@ -156,6 +156,30 @@ pub struct ServerStats {
     pub rusage_utime: f64,
     pub rusage_stime: f64,
     pub rusage_maxrss: u64,
+    /// Threads that serve connections and run the queue: `--threads`, 1 by
+    /// default (tuber 0.35.0). 0 from older servers and beanstalkd, which do
+    /// not send it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub threads: u64,
+    /// How much of the last minute the threads spent running, averaged over
+    /// them, in percent (tuber 0.35.0). A thread waiting for a WAL fsync
+    /// counts as busy. Over 70, tuber's docs say another thread would help,
+    /// unless `engine_busy_percent` is near 100.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub threads_busy_percent: u64,
+    /// How much of the last minute the queue's engine spent on commands and
+    /// ticks, in percent (tuber 0.35.0). It runs on one thread at a time
+    /// however many there are, so near 100 another thread won't help.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub engine_busy_percent: u64,
+    /// Seconds the threads have spent running since the server started,
+    /// summed over them (tuber 0.35.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub threads_busy_seconds: f64,
+    /// Seconds the engine has spent on commands and ticks since the server
+    /// started (tuber 0.35.0).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub engine_busy_seconds: f64,
     pub draining: bool,
     pub max_job_size: u64,
     pub current_jobs_size: u64,
@@ -308,6 +332,11 @@ impl ServerStats {
             rusage_utime: m.f64("rusage-utime"),
             rusage_stime: m.f64("rusage-stime"),
             rusage_maxrss: m.u64("rusage-maxrss"),
+            threads: m.u64("threads"),
+            threads_busy_percent: m.u64("threads-busy-percent"),
+            engine_busy_percent: m.u64("engine-busy-percent"),
+            threads_busy_seconds: m.f64("threads-busy-seconds"),
+            engine_busy_seconds: m.f64("engine-busy-seconds"),
             draining: m.bool("draining"),
             max_job_size: m.u64("max-job-size"),
             current_jobs_size: m.u64("current-jobs-size"),
@@ -932,6 +961,21 @@ queue-time-samples: 28089
         let s = ServerStats::from_yaml("---\nversion: 1.13\ntotal-jobs: 120\n");
         assert_eq!((s.total_jobs_created, s.current_groups_stuck), (0, 0));
         assert_eq!(s.jobs_created(), 120);
+    }
+
+    /// tuber 0.35.0 says how busy its threads and its engine have been.
+    #[test]
+    fn parses_how_busy_the_threads_are() {
+        let s = ServerStats::from_yaml(
+            "---\nthreads: 2\nthreads-busy-percent: 74\nengine-busy-percent: 31\n\
+             threads-busy-seconds: 12.500000\nengine-busy-seconds: 3.250000\n",
+        );
+        assert_eq!((s.threads, s.threads_busy_percent, s.engine_busy_percent), (2, 74, 31));
+        assert_eq!((s.threads_busy_seconds, s.engine_busy_seconds), (12.5, 3.25));
+        assert!(s.other.is_empty(), "{:?}", s.other);
+
+        let older = ServerStats::from_yaml("---\nversion: 0.34.1\n");
+        assert_eq!((older.threads, older.threads_busy_percent, older.engine_busy_percent), (0, 0, 0));
     }
 
     /// tuber 0.34.1 names a group's buried jobs, as a YAML flow list.
