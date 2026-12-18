@@ -9,7 +9,9 @@ repository.workspace = true
 readme.workspace = true
 
 [dependencies]
-tokio = { workspace = true }
+# Only what the client uses, so an app that depends on it gets no more of
+# tokio than it asks for itself. No "rt": the client spawns nothing.
+tokio = { workspace = true, features = ["net", "io-util", "time"] }
 
 # webpki-roots, since the Docker image has no certificates of its own.
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"], optional = true }
@@ -25,5 +27,5 @@ serde = ["dep:serde"]
 tls = ["dep:tokio-rustls", "dep:webpki-roots"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
