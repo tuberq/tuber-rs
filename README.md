@@ -292,6 +292,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - How long each tube's longest-waiting job has waited, in yellow while the tube is short of workers: it has had a job that could start, and no worker free to take it, so more workers would help (tuber 0.26.0)
 - A detail pane for whichever tube the cursor is on: how long its quick jobs and its slow ones run, percentiles of run times and waits, oldest job ages, bury rate, `idp:` dedups (a dedup against a buried job in red), jobs requeued by a timeout or a disconnect, watcher counts
 - Server totals as a footer row on the table, selectable like a tube to turn the pane over to the server
+- How busy the server's threads and its queue engine were over the last minute, and past 70%, what tuber's docs say would help: another thread (`--threads`), or batches when the engine, which runs on one thread, is near 100% (tuber 0.35.0)
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
 - Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried and what it holds, to retry only those that failed for one reason, or retry or delete them one by one (tuber 0.31.0)
