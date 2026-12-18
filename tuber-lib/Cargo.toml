@@ -29,3 +29,7 @@ tls = ["dep:tokio-rustls", "dep:webpki-roots"]
 [dev-dependencies]
 tokio = { workspace = true, features = ["full", "test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The tuber-client-conformance harness, tests/conformance.rs.
+serde_json = { workspace = true }
+# For the sha256 of each case file; already in the tree under rcgen and tokio-rustls.
+aws-lc-rs = "1"
