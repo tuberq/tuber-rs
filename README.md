@@ -86,7 +86,7 @@ tuber-cli stats-con shopify
 tuber-cli list-rates
 tuber-cli stats-rate shopify
 tuber-cli list-groups
-tuber-cli stats-group batch-1
+tuber-cli stats-group batch-1     # and the buried jobs holding it up (tuber 0.34.1)
 
 # The job an idempotency key names (tuber 0.23.0); exits 3 if there is none
 tuber-cli stats-idp emails welcome-42
@@ -295,6 +295,7 @@ A real-time terminal dashboard for monitoring tuber queues.
 - A band across the selected row, so a tube's numbers can be followed to the end of a long table. It is pale on a light terminal and slate on a dark one, and on macOS it switches with the system appearance when the terminal's theme follows it
 - Queue growth indicators
 - Buried job highlighting, and a list of a tube's buried jobs with when and why each was buried and what it holds, to retry only those that failed for one reason, or retry or delete them one by one (tuber 0.31.0)
+- A red count of the groups a buried job holds up, beside the buried total: their `aft:` jobs wait until it's kicked or deleted, and `tuber-cli stats-group` names the buried jobs (tuber 0.34.1)
 - Auto-reconnect on connection loss
 - Several servers at once, switched with `←` `→` or their number, each polled in the background so one in trouble shows in the server list while you watch another
 

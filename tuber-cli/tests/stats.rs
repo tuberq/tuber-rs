@@ -173,3 +173,22 @@ fn a_server_without_keys_refuses_the_query() {
     assert_eq!(out.status.code(), Some(5));
     assert!(String::from_utf8_lossy(&out.stderr).contains("UNKNOWN_COMMAND"));
 }
+
+/// tuber 0.34.1 names a group's buried jobs, which hold up its `aft:` jobs,
+/// and counts the groups held up so in `stats`. An older tuber's group has no
+/// list, and reads as none.
+#[test]
+fn stats_group_names_the_buried_jobs_holding_it_up() {
+    let yaml = "---\nname: \"batch-1\"\nready: 0\nreserved: 0\ndelayed: 0\nburied: 2\n\
+                buried-jobs: [42, 57]\nwaiting-jobs: 3\n";
+    let v = stats_json(yaml, &["stats-group", "batch-1"]);
+    assert_eq!(v["buried_jobs"], serde_json::json!([42, 57]));
+    assert_eq!(v["waiting_jobs"], 3);
+
+    let older = "---\nname: \"batch-1\"\nready: 0\nreserved: 0\ndelayed: 0\nburied: 2\nwaiting-jobs: 3\n";
+    assert_eq!(stats_json(older, &["stats-group", "batch-1"])["buried_jobs"], serde_json::json!([]));
+
+    let v = stats_json("---\ntotal-jobs: 120\ntotal-jobs-created: 30577\ncurrent-groups-stuck: 1\n", &["stats"]);
+    assert_eq!((v["total_jobs"].clone(), v["total_jobs_created"].clone()), (120.into(), 30577.into()));
+    assert_eq!(v["current_groups_stuck"], 1);
+}

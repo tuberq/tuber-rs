@@ -90,6 +90,16 @@ impl<'a> Fields<'a> {
         self.0.remove(key) == Some("true")
     }
 
+    /// A YAML flow list of numbers: `[42, 57]`. Empty for `[]`, and if it's
+    /// absent, as from an older server.
+    pub fn u64_list(&mut self, key: &str) -> Vec<u64> {
+        let Some(list) = self.0.remove(key) else {
+            return Vec::new();
+        };
+        let items = list.strip_prefix('[').and_then(|l| l.strip_suffix(']')).unwrap_or(list);
+        items.split(',').filter_map(|n| n.trim().parse().ok()).collect()
+    }
+
     /// What's left, by the names the structs' own fields have in JSON:
     /// `time-ready-p95` is `time_ready_p95`.
     pub fn rest(self) -> BTreeMap<String, StatValue> {
