@@ -1457,7 +1457,7 @@ fn render_bottom_panel(
             rates.puts, rates.reserves, rates.deletes
         )),
         Span::styled("  (", Style::default().fg(Color::DarkGray)),
-        Span::raw(format!("{} total", format_number(snap.server.total_jobs))),
+        Span::raw(format!("{} total", format_number(snap.server.jobs_created()))),
         Span::styled(")", Style::default().fg(Color::DarkGray)),
     ]);
 
@@ -1479,6 +1479,17 @@ fn render_bottom_panel(
         Span::styled("  Buried: ", Style::default().fg(Color::DarkGray)),
         Span::styled(format!("{total_buried} total"), buried_style),
     ];
+
+    // Groups whose `aft:` jobs wait on a buried job, and will until someone
+    // kicks or deletes it (tuber 0.34.1). Absent at 0, as paused tubes are.
+    let stuck = snap.server.current_groups_stuck;
+    if stuck > 0 {
+        line2_spans.push(Span::styled("  Stuck: ", Style::default().fg(Color::DarkGray)));
+        line2_spans.push(Span::styled(
+            format!("{stuck} group{}", if stuck == 1 { "" } else { "s" }),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if paused_count > 0 {
         line2_spans.push(Span::styled("  Paused: ", Style::default().fg(Color::DarkGray)));
@@ -2064,7 +2075,7 @@ fn server_detail_lines(snap: &Snapshot, rates: ServerRates, width: usize) -> Vec
                 true => Vec::new(),
                 false => pair(format_duration(server.processing_time_fast_threshold), "fast/slow split"),
             },
-            pair(format_number(server.total_jobs), "jobs ever"),
+            pair(format_number(server.jobs_created()), "jobs ever"),
             if server.tcp_keepalive > 0 {
                 pair(format_secs(server.tcp_keepalive), "keepalive")
             } else {
@@ -3231,6 +3242,50 @@ mod tests {
             .unwrap_or_else(|| panic!("no schedules line:\n{frame}"));
         assert_eq!(schedules, "9 entries \u{00b7} 300B of memory");
         assert!(detail_line(&lines, "tuning").unwrap().contains("1m keepalive"), "no keepalive");
+    }
+
+    /// `total-jobs` starts again at each restart, and counts the jobs replayed
+    /// with the ones put, so "jobs ever" is tuber 0.34.1's
+    /// `total-jobs-created` where the server sends it.
+    #[test]
+    fn jobs_ever_is_the_count_a_restart_keeps() {
+        let server = ServerStats::from_yaml(
+            "version: tuber 0.34.1\ntotal-jobs: 120\ntotal-jobs-created: 5400000\n",
+        );
+        let mut app = App::new(vec!["test:11300".to_string()]);
+        app.update(0, Snapshot::new(server, sample_tubes()));
+        app.server_mut().selected = Some(Selection::Server);
+        let lines = draw_frame(&app, 100, 34);
+        let frame = lines.join("\n");
+        assert!(frame.contains("(5.4M total)"), "throughput line:\n{frame}");
+        let tuning = detail_line(&lines, "tuning").unwrap();
+        assert!(tuning.contains("5.4M jobs ever"), "tuning reads {tuning:?}");
+
+        // An older tuber has only `total-jobs`.
+        let mut app = busy_server_app();
+        app.server_mut().selected = Some(Selection::Server);
+        let lines = draw_frame(&app, 100, 34);
+        assert!(lines.join("\n").contains("(2.2M total)"), "{lines:#?}");
+        assert!(detail_line(&lines, "tuning").unwrap().contains("2.2M jobs ever"));
+    }
+
+    /// A group whose `aft:` jobs wait on a buried job is stuck until someone
+    /// kicks or deletes it, so tuber 0.34.1's count of them is in red beside
+    /// the buried total, and absent at 0, as paused tubes are.
+    #[test]
+    fn stuck_groups_are_counted_beside_buried_jobs() {
+        let stats_line = |yaml: &str| {
+            let mut app = App::new(vec!["test:11300".to_string()]);
+            app.update(0, Snapshot::new(ServerStats::from_yaml(yaml), sample_tubes()));
+            let lines = draw_frame(&app, 120, 30);
+            lines.into_iter().find(|l| l.starts_with(" Timeouts:")).expect("no second stats line")
+        };
+        let line = stats_line("version: tuber 0.34.1\ncurrent-groups-stuck: 2\n");
+        let (buried, stuck) = (line.find("Buried:").unwrap(), line.find("Stuck: 2 groups"));
+        assert!(stuck.is_some_and(|s| s > buried), "{line:?}");
+        assert!(stats_line("version: tuber 0.34.1\ncurrent-groups-stuck: 1\n").contains("Stuck: 1 group"));
+        assert!(!stats_line("version: tuber 0.34.1\ncurrent-groups-stuck: 0\n").contains("Stuck"));
+        assert!(!stats_line("version: tuber 0.34.0\n").contains("Stuck"));
     }
 
     /// A label as wide as its column runs into its value (`schedules9 entries`),

@@ -106,6 +106,12 @@ pub struct ServerStats {
     #[cfg_attr(feature = "serde", serde(default))]
     pub current_jobs_held: u64,
     pub current_jobs_buried: u64,
+    /// Groups a buried job holds up: those with a buried job and `aft:` jobs
+    /// waiting on them, which wait until it's kicked or deleted (tuber
+    /// 0.34.1). `stats-group` names a group's buried jobs. 0 from older
+    /// servers and beanstalkd, which do not send it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub current_groups_stuck: u64,
     /// Jobs put, one by one or in a `put-batch`: tuber counts each job a
     /// batch tried as a put.
     pub cmd_put: u64,
@@ -137,7 +143,16 @@ pub struct ServerStats {
     /// servers and beanstalkd, which do not send it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub job_disconnects: u64,
+    /// Jobs put since the server started, and with `-b` the jobs it replayed
+    /// from the WAL at the start. A restart starts it again, so it isn't the
+    /// jobs the server has ever made: see [`jobs_created`](Self::jobs_created).
     pub total_jobs: u64,
+    /// Jobs the server has ever created: the newest job's id, as ids go up by
+    /// one and aren't reused (tuber 0.34.1). With `-b` the WAL keeps it, so a
+    /// restart doesn't reset it, even with every job deleted. 0 from older
+    /// servers and beanstalkd, which do not send it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub total_jobs_created: u64,
     pub rusage_utime: f64,
     pub rusage_stime: f64,
     pub rusage_maxrss: u64,
@@ -251,6 +266,18 @@ impl ServerStats {
         self.puts_refused_memory.saturating_add(self.puts_refused_storage)
     }
 
+    /// Jobs the server has ever created: `total_jobs_created`, or from a
+    /// server before tuber 0.34.1, and beanstalkd, `total_jobs`, the nearest
+    /// they have, which a restart starts again.
+    pub fn jobs_created(&self) -> u64 {
+        // A server that sends it has created a job by the time it has put or
+        // replayed one, so 0 is a server that doesn't, or one with no jobs.
+        match self.total_jobs_created {
+            0 => self.total_jobs,
+            created => created,
+        }
+    }
+
     pub fn from_yaml(yaml: &str) -> Self {
         let mut m = Fields::parse(yaml);
         Self {
@@ -266,6 +293,7 @@ impl ServerStats {
             current_jobs_delayed: m.u64("current-jobs-delayed"),
             current_jobs_held: m.u64("current-jobs-held"),
             current_jobs_buried: m.u64("current-jobs-buried"),
+            current_groups_stuck: m.u64("current-groups-stuck"),
             cmd_put: m.u64("cmd-put"),
             cmd_reserve: m.u64("cmd-reserve"),
             cmd_reserve_with_timeout: m.u64("cmd-reserve-with-timeout"),
@@ -276,6 +304,7 @@ impl ServerStats {
             job_timeouts: m.u64("job-timeouts"),
             job_disconnects: m.u64("job-disconnects"),
             total_jobs: m.u64("total-jobs"),
+            total_jobs_created: m.u64("total-jobs-created"),
             rusage_utime: m.f64("rusage-utime"),
             rusage_stime: m.f64("rusage-stime"),
             rusage_maxrss: m.u64("rusage-maxrss"),
@@ -614,19 +643,29 @@ pub struct GroupStats {
     pub reserved: u64,
     pub delayed: u64,
     pub buried: u64,
+    /// The buried jobs' ids, oldest bury first, at most 50: `buried` counts
+    /// them all (tuber 0.34.1). Each holds up the group's `aft:` jobs until
+    /// it's kicked or deleted. Empty from older servers, which do not send it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub buried_jobs: Vec<u64>,
     pub waiting_jobs: u64,
+    /// Everything else the server sent. See [`StatValue`].
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub other: BTreeMap<String, StatValue>,
 }
 
 impl GroupStats {
     pub fn from_yaml(yaml: &str) -> Self {
-        let m = parse_yaml_map(yaml);
+        let mut m = Fields::parse(yaml);
         Self {
-            name: get_str(&m, "name"),
-            ready: get_u64(&m, "ready"),
-            reserved: get_u64(&m, "reserved"),
-            delayed: get_u64(&m, "delayed"),
-            buried: get_u64(&m, "buried"),
-            waiting_jobs: get_u64(&m, "waiting-jobs"),
+            name: m.str("name"),
+            ready: m.u64("ready"),
+            reserved: m.u64("reserved"),
+            delayed: m.u64("delayed"),
+            buried: m.u64("buried"),
+            buried_jobs: m.u64_list("buried-jobs"),
+            waiting_jobs: m.u64("waiting-jobs"),
+            other: m.rest(),
         }
     }
 }
@@ -871,6 +910,54 @@ queue-time-samples: 28089
     fn held_defaults_to_zero_when_absent() {
         assert_eq!(TubeStats::from_yaml(PAUSED_TUBE).current_jobs_held, 0);
         assert_eq!(ServerStats::from_yaml("---\nversion: 1.13\n").current_jobs_held, 0);
+    }
+
+    /// `total-jobs` starts again at a restart, and counts the jobs replayed
+    /// as well as those put; tuber 0.34.1's `total-jobs-created` doesn't.
+    #[test]
+    fn jobs_created_is_the_count_a_restart_keeps() {
+        let s = ServerStats::from_yaml(
+            "---\ntotal-jobs: 120\ntotal-jobs-created: 30577\ncurrent-groups-stuck: 2\n",
+        );
+        assert_eq!((s.total_jobs, s.total_jobs_created), (120, 30577));
+        assert_eq!(s.jobs_created(), 30577);
+        assert_eq!(s.current_groups_stuck, 2);
+        assert!(s.other.is_empty(), "{:?}", s.other);
+    }
+
+    /// Older servers and beanstalkd send neither, and `total_jobs` is the
+    /// nearest they have.
+    #[test]
+    fn jobs_created_falls_back_to_total_jobs() {
+        let s = ServerStats::from_yaml("---\nversion: 1.13\ntotal-jobs: 120\n");
+        assert_eq!((s.total_jobs_created, s.current_groups_stuck), (0, 0));
+        assert_eq!(s.jobs_created(), 120);
+    }
+
+    /// tuber 0.34.1 names a group's buried jobs, as a YAML flow list.
+    #[test]
+    fn parses_a_groups_buried_jobs() {
+        let yaml = "---\nname: \"batch-1\"\nready: 1\nreserved: 0\ndelayed: 0\nburied: 2\n\
+                    buried-jobs: [42, 57]\nwaiting-jobs: 3\n";
+        let g = GroupStats::from_yaml(yaml);
+        assert_eq!(g.name, "batch-1");
+        assert_eq!((g.ready, g.buried, g.waiting_jobs), (1, 2, 3));
+        assert_eq!(g.buried_jobs, vec![42, 57]);
+        assert!(g.other.is_empty(), "{:?}", g.other);
+
+        let none = GroupStats::from_yaml("---\nname: \"b\"\nburied: 0\nburied-jobs: []\n");
+        assert!(none.buried_jobs.is_empty());
+        let older = GroupStats::from_yaml("---\nname: \"b\"\nburied: 2\nwaiting-jobs: 1\n");
+        assert!(older.buried_jobs.is_empty());
+        assert_eq!(older.buried, 2);
+    }
+
+    /// A field this client has no name for is kept, as the other stats keep
+    /// theirs, so a newer server's show up in `tuber-cli stats-group`.
+    #[test]
+    fn group_stats_keep_fields_they_do_not_know() {
+        let g = GroupStats::from_yaml("---\nname: \"b\"\nburied: 0\noldest-age: 12\n");
+        assert_eq!(g.other["oldest_age"], StatValue::Int(12));
     }
 
     #[test]
