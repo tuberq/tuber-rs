@@ -1,5 +1,5 @@
 //! The file `tuber-cli schedule-sync` reads: a JSON array of entries, in the
-//! option names tuber-gem's `schedules.sync` takes.
+//! option names tuber-ruby's `schedules.sync` takes.
 //!
 //! ```json
 //! [
@@ -18,7 +18,7 @@ use anyhow::{bail, Context};
 use serde::Deserialize;
 use tuber_lib::schedule::ScheduleEntry;
 
-/// Defaults for what a put line carries, as tuber-gem defaults them, so an
+/// Defaults for what a put line carries, as tuber-ruby defaults them, so an
 /// entry means the same schedule whichever syncs it. `tuber-cli put` uses
 /// them too. Under 1024 is urgent, and a job left at the default should not
 /// jump ahead of everything else.
