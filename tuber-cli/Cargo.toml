@@ -10,7 +10,7 @@ readme.workspace = true
 
 [dependencies]
 tuber-lib = { workspace = true, features = ["serde", "tls"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }

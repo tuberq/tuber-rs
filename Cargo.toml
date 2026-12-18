@@ -15,7 +15,9 @@ readme = "README.md"
 # The version is what a packaged tuber-cli or tuber-tui asks for, so it moves
 # with [workspace.package] version above.
 tuber-lib = { path = "tuber-lib", version = "0.33.0" }
-tokio = { version = "1", features = ["full"] }
+# No features here: a member can add features to a workspace dependency but
+# can't take them away, and tuber-lib asks for only the ones it uses.
+tokio = "1"
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
