@@ -65,7 +65,7 @@ enum Command {
         #[arg(long, default_value = "default")]
         tube: String,
 
-        /// Job priority (0 is highest; the default is tuber-gem's)
+        /// Job priority (0 is highest; the default is tuber-ruby's)
         #[arg(long, default_value_t = schedule_file::DEFAULT_PRI)]
         priority: u32,
 
@@ -123,7 +123,7 @@ enum Command {
         #[arg(long, default_value = "default")]
         tube: String,
 
-        /// Job priority (0 is highest; the default is tuber-gem's)
+        /// Job priority (0 is highest; the default is tuber-ruby's)
         #[arg(long, default_value_t = schedule_file::DEFAULT_PRI)]
         priority: u32,
 

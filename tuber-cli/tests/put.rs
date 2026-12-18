@@ -105,7 +105,7 @@ fn a_concurrency_key_may_carry_its_limit() {
     assert_eq!(sent[1], "put 65536 0 120 1 idp:k:60 con:user-42:3");
 }
 
-/// With no --priority a put takes 65536, as tuber-gem, beaneater, `tuber put`
+/// With no --priority a put takes 65536, as tuber-ruby, beaneater, `tuber put`
 /// and a schedule file's entries do, so a job put by hand queues alongside
 /// theirs rather than ahead of them.
 #[test]
