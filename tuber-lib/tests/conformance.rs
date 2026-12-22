@@ -6,7 +6,7 @@
 //!
 //!     cargo test -p tuber-lib --test conformance
 
-// conformance-rules: 1
+// conformance-rules: 2
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ const COLUMN: &str = "tuber-lib";
 const BOUND: Duration = Duration::from_secs(10);
 
 /// The README's Operations that this harness has a call for.
-const OPS: [&str; 7] = [
+const OPS: [&str; 11] = [
     "use",
     "watch",
     "ignore",
@@ -34,6 +34,10 @@ const OPS: [&str; 7] = [
     "put_batch",
     "peek_ready",
     "reserve_with_timeout",
+    "delete",
+    "release",
+    "bury",
+    "touch",
 ];
 
 /// The tuber-rs checkout: this crate's parent.
@@ -406,6 +410,7 @@ async fn perform(client: &mut Option<TuberClient>, address: &str, call: &Value) 
     }
     let client = client.as_mut().unwrap();
     let number = |key: &str| str_of(call, key).parse::<u32>().unwrap();
+    let id = || str_of(call, "id").parse::<u64>().unwrap();
     let tube = str_of(call, "tube");
     let done = match str_of(call, "op") {
         "use" => client.use_tube(tube).await.map(drop),
@@ -432,6 +437,13 @@ async fn perform(client: &mut Option<TuberClient>, address: &str, call: &Value) 
             }
             Err(e) => Err(e),
         },
+        "delete" => client.delete(id()).await,
+        "release" => client.release(id(), number("pri"), number("delay")).await,
+        "bury" => match call.get("reason").and_then(Value::as_str) {
+            Some(reason) => client.bury_with_reason(id(), number("pri"), reason).await,
+            None => client.bury(id(), number("pri")).await,
+        },
+        "touch" => client.touch(id()).await,
         op => panic!("no call for {op}"),
     };
     match done {
@@ -509,6 +521,8 @@ struct Script {
 #[derive(Default)]
 struct State {
     next: usize,
+    /// The ID of each session, by the name the case gives it.
+    session_ids: BTreeMap<String, String>,
     failures: Vec<String>,
     judging: bool,
     tasks: Vec<JoinHandle<()>>,
@@ -685,9 +699,9 @@ async fn serve(stream: TcpStream, conn: usize, script: Arc<Script>, state: Arc<M
             let want_verb = want_line.split(' ').next().unwrap_or("");
             let put_tube = script.profile["put_tube"].as_bool().unwrap_or(false);
             let got = canonical(&verb, &line, &body, &used, put_tube);
-            if got.is_none()
-                || got != canonical(want_verb, want_line, want_rest.as_bytes(), &used, put_tube)
-            {
+            let wanted = name_session(&state, want_line, &line)
+                .and_then(|w| canonical(want_verb, w, want_rest.as_bytes(), &used, put_tube));
+            if got.is_none() || got != wanted {
                 let sent = format!("{line}\r\n{}", String::from_utf8_lossy(&body));
                 return refuse(format!(
                     "sent {sent:?}, where exchange {next} sends {want:?}"
@@ -781,6 +795,28 @@ async fn read_body(
         return Err(());
     }
     Ok(body)
+}
+
+/// `want`, a case's line, with any session it names in braces as the ID that
+/// `line` sends. `None` when that can't be the one, which is the ID the name
+/// had before, or for a new name one that no other has.
+fn name_session<'a>(state: &Mutex<State>, want: &'a str, line: &'a str) -> Option<&'a str> {
+    let name = want
+        .strip_prefix("session {")
+        .and_then(|w| w.strip_suffix('}'));
+    let Some(name) = name else {
+        return Some(want);
+    };
+    let id = line.strip_prefix("session ")?;
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"-+/;.$_()".contains(&b);
+    if !(1..=36).contains(&id.len()) || !id.bytes().all(allowed) {
+        return None;
+    }
+    let ids = &mut state.lock().unwrap().session_ids;
+    if !ids.contains_key(name) && !ids.values().any(|other| other == id) {
+        ids.insert(name.to_string(), id.to_string());
+    }
+    (ids.get(name)? == id).then_some(line)
 }
 
 /// The README's Matching: `None` when it can't be read.
