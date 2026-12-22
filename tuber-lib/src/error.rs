@@ -61,6 +61,10 @@ pub enum Error {
     OutOfMemory,
     /// `OUT_OF_STORAGE`: the server's disk is full.
     OutOfStorage,
+    /// `BURIED` to a `release`: beanstalkd couldn't queue the job, for want of
+    /// memory above all, and buried it instead. It runs again only once it's
+    /// kicked, and this connection no longer holds it. Tuber never does this.
+    Buried,
     /// `JOB_TOO_BIG`: the body is over the server's size limit.
     JobTooBig,
     /// `BAD_FORMAT`: the server couldn't parse the command.
@@ -93,7 +97,8 @@ pub enum Error {
 impl Error {
     /// The error a refusal from tuber stands for, if it is one: a word, or
     /// two for `BAD_FORMAT CYCLE`.
-    /// `DEADLINE_SOON` isn't: it is a reserve's answer, read before this.
+    /// `DEADLINE_SOON` isn't: it is a reserve's answer, read before this. Nor
+    /// is `BURIED`, a refusal of a `release` and nothing else.
     pub(crate) fn from_reply(line: &str) -> Option<Self> {
         const REFUSALS: [Error; 11] = [
             Error::NotFound,
@@ -120,6 +125,7 @@ impl Error {
             Self::InternalError => "INTERNAL_ERROR",
             Self::OutOfMemory => "OUT_OF_MEMORY",
             Self::OutOfStorage => "OUT_OF_STORAGE",
+            Self::Buried => "BURIED",
             Self::JobTooBig => "JOB_TOO_BIG",
             Self::BadFormat => "BAD_FORMAT",
             Self::Cycle => "BAD_FORMAT CYCLE",

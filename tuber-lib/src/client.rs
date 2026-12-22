@@ -904,15 +904,16 @@ impl TuberClient {
     /// Put a job this connection holds back in its tube, to run again, at
     /// `priority` and after `delay` seconds: how a worker gives up on a job
     /// for now without burying it. [`Error::NotFound`] if this connection
-    /// doesn't hold it. [`Error::OutOfMemory`] when beanstalkd, out of
-    /// memory, buried the job instead.
+    /// doesn't hold it. [`Error::Buried`] when beanstalkd couldn't queue the
+    /// job, for want of memory above all, and buried it: it runs again only
+    /// once it's kicked, and this connection no longer holds it.
     /// Sends: `release <id> <pri> <delay>\r\n` — expects: `RELEASED\r\n`
     pub async fn release(&mut self, id: u64, priority: u32, delay: u32) -> Result<()> {
         self.send_line(&format!("release {id} {priority} {delay}")).await?;
         let line = self.read_line().await?;
         match line.as_str() {
             "RELEASED" => Ok(()),
-            "BURIED" => Err(Error::OutOfMemory),
+            "BURIED" => Err(Error::Buried),
             _ => Err(self.refusal(line).await),
         }
     }
@@ -2259,11 +2260,15 @@ mod tests {
 
     /// beanstalkd answers a release it couldn't queue for want of memory
     /// `BURIED`: the job is buried rather than ready, and the connection fine.
+    /// Its own error, as beanstalkd can answer a release `OUT_OF_MEMORY` too,
+    /// and then there's no buried job to kick.
     #[tokio::test]
-    async fn a_release_buried_for_want_of_memory_is_out_of_memory() {
+    async fn a_release_buried_for_want_of_memory_is_buried() {
         let (addr, _server) = converse(&[b"BURIED", b"TOUCHED_ALL 0"]).await;
         let mut c = TuberClient::connect(&addr).await.unwrap();
-        assert!(matches!(c.release(5, 0, 0).await.unwrap_err(), Error::OutOfMemory));
+        let err = c.release(5, 0, 0).await.unwrap_err();
+        assert!(matches!(err, Error::Buried), "{err:?}");
+        assert_eq!((err.reply(), err.is_fatal()), (Some("BURIED"), false));
         assert_eq!(c.touch_all().await.unwrap(), 0);
     }
 
